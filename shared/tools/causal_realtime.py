@@ -40,6 +40,14 @@ class CausalRealtime:
     def delay_seconds(self):
         return self.voice.delay_seconds + DELAY_SECONDS
 
+    def reset(self):
+        with self.lock:
+            self.gate.reset()
+            self.softener = TrebleSoftener()
+            self.lowpass.reset()
+            self.limiter.reset()
+            self.voice.reset_stream_state()
+
     def prepare(self, sample_rate):
         if sample_rate != SAMPLE_RATE:
             raise ValueError("Causal Voice Changer requires a 48 kHz audio route.")

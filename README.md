@@ -35,6 +35,7 @@ For remote access, pass `--host 0.0.0.0 --no-open --auth user:password`.
 python core.py --help
 python core.py train --help
 python core.py infer --help
+python core.py causal-infer --help
 python -m causalvc.build --help
 ```
 

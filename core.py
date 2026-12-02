@@ -838,14 +838,73 @@ def _get_version():
 VERSION = _get_version()
 
 
+def run_causal_infer_script(
+    model_path: str,
+    input_path: str,
+    output_path: str = "",
+    pitch: float = 0.0,
+    index_rate: float = 0.0,
+    threshold: float = -60.0,
+    input_gain_db: float = 0.0,
+    output_gain_db: float = 0.0,
+    pitch_offset_hz: float = 0.0,
+    pitch_floor_hz: float = 0.0,
+    pitch_ceiling_hz: float = 0.0,
+    pitch_floor_keep: float = 0.25,
+    pitch_ceiling_keep: float = 0.25,
+    vowel_smoothing: bool = True,
+    output_lpf: str = "auto",
+    export_format: str = "wav",
+    device: str = None,
+):
+    from pathlib import Path
+    from shared.desktop.convert import convert_causal
+
+    source = Path(input_path)
+    fmt = export_format.lower()
+    if output_path:
+        target = Path(output_path)
+    elif source.is_dir():
+        target = source.parent / f"{source.name}_converted"
+    else:
+        target = source.with_name(f"{source.stem}_converted.{fmt}")
+    if not source.is_dir() and not target.suffix:
+        target = target.with_suffix(f".{fmt}")
+
+    written = convert_causal(
+        model_path,
+        source,
+        target,
+        {
+            "pitch": pitch,
+            "index_rate": index_rate,
+            "threshold": threshold,
+            "input_gain_db": input_gain_db,
+            "output_gain_db": output_gain_db,
+            "pitch_offset_hz": pitch_offset_hz,
+            "pitch_floor_hz": pitch_floor_hz,
+            "pitch_ceiling_hz": pitch_ceiling_hz,
+            "pitch_floor_keep": pitch_floor_keep,
+            "pitch_ceiling_keep": pitch_ceiling_keep,
+            "vowel_smoothing": vowel_smoothing,
+            "output_lpf": output_lpf,
+            "format": fmt,
+            "device": device,
+        },
+    )
+    if source.is_dir():
+        return f"Converted {len(written)} file(s) from {source} to {target}.", str(target)
+    return f"File {source} inferred successfully.", written[0] if written else str(target)
+
+
 def _infer_opts(func):
     """Core inference options shared by infer and batch_infer."""
     opts = [
         click.option(
             "--pitch",
-            type=click.IntRange(-24, 24),
+            type=click.FloatRange(-48, 48),
             default=0,
-            help="Set the pitch of the audio. Higher values result in a higher pitch.",
+            help="Set the pitch of the audio in semitones. Higher values result in a higher pitch.",
         ),
         click.option(
             "--index-rate",
@@ -932,14 +991,32 @@ def cli(ctx):
     "--output-path", required=True, help="Full path to the output audio file."
 )
 @click.option(
-    "--pth-path", required=True, help="Full path to the RVC model file (.pth)."
+    "--pth-path",
+    required=True,
+    help="Full path to the voice model file (.pth for RVC, or .cvc/.causalvc.json for CausalVC).",
 )
 @click.option(
-    "--index-path", required=True, help="Full path to the index file (.index)."
+    "--index-path",
+    default="",
+    help="Full path to the RVC index file (.index). Ignored for CausalVC voices.",
 )
 @_infer_opts
 def infer(**kwargs):
-    """Run voice conversion on a single audio file."""
+    """Run voice conversion on a single prerecorded audio file (RVC or CausalVC)."""
+    from shared.tools.causal_voices import is_causal_voice
+
+    if is_causal_voice(kwargs["pth_path"]):
+        msg, _ = run_causal_infer_script(
+            model_path=kwargs["pth_path"],
+            input_path=kwargs["input_path"],
+            output_path=kwargs["output_path"],
+            pitch=float(kwargs["pitch"]),
+            index_rate=float(kwargs["index_rate"]),
+            export_format=kwargs["export_format"].lower(),
+        )
+        click.echo(msg)
+        return
+    kwargs["pitch"] = int(round(kwargs["pitch"]))
     result = run_infer_script(**kwargs)
     click.echo(result[0])
 
@@ -952,16 +1029,58 @@ def infer(**kwargs):
     "--output-folder", required=True, help="Folder for saving output audio files."
 )
 @click.option(
-    "--pth-path", required=True, help="Full path to the RVC model file (.pth)."
+    "--pth-path",
+    required=True,
+    help="Full path to the voice model file (.pth for RVC, or .cvc/.causalvc.json for CausalVC).",
 )
 @click.option(
-    "--index-path", required=True, help="Full path to the index file (.index)."
+    "--index-path",
+    default="",
+    help="Full path to the RVC index file (.index). Ignored for CausalVC voices.",
 )
 @_infer_opts
 def batch_infer(**kwargs):
-    """Run voice conversion on multiple audio files in a folder."""
+    """Run voice conversion on multiple prerecorded audio files in a folder (RVC or CausalVC)."""
+    from shared.tools.causal_voices import is_causal_voice
+
+    if is_causal_voice(kwargs["pth_path"]):
+        msg, _ = run_causal_infer_script(
+            model_path=kwargs["pth_path"],
+            input_path=kwargs["input_folder"],
+            output_path=kwargs["output_folder"],
+            pitch=float(kwargs["pitch"]),
+            index_rate=float(kwargs["index_rate"]),
+            export_format=kwargs["export_format"].lower(),
+        )
+        click.echo(msg)
+        return
+    kwargs["pitch"] = int(round(kwargs["pitch"]))
     result = run_batch_infer_script(**kwargs)
     click.echo(result)
+
+
+@cli.command("causal-infer")
+@click.option("--model", "model_path", required=True, help="Path to a CausalVC voice (.cvc, .causalvc.json, or .nextvc.json).")
+@click.option("--input", "input_path", required=True, help="Input audio file or folder.")
+@click.option("--output", "output_path", default="", help="Output audio file or folder (default: next to input).")
+@click.option("--pitch", type=click.FloatRange(-48, 48), default=0.0, show_default=True, help="Pitch shift in semitones.")
+@click.option("--index-rate", type=click.FloatRange(0, 1), default=0.0, show_default=True, help="Voice index blend strength (0-1).")
+@click.option("--threshold", type=click.FloatRange(-60, 0), default=-60.0, show_default=True, help="Noise gate threshold in dB (-60 disables).")
+@click.option("--input-gain-db", type=click.FloatRange(-24, 24), default=0.0, show_default=True, help="Input gain in dB.")
+@click.option("--output-gain-db", type=click.FloatRange(-24, 24), default=0.0, show_default=True, help="Output gain in dB.")
+@click.option("--pitch-offset-hz", type=click.FloatRange(-300, 300), default=0.0, show_default=True, help="Linear pitch offset in Hz.")
+@click.option("--pitch-floor-hz", type=click.FloatRange(0, 500), default=0.0, show_default=True, help="Soft pitch floor in Hz (0 disables).")
+@click.option("--pitch-ceiling-hz", type=click.FloatRange(0, 1000), default=0.0, show_default=True, help="Soft pitch ceiling in Hz (0 disables).")
+@click.option("--pitch-floor-keep", type=click.FloatRange(0, 1), default=0.25, show_default=True, help="Share kept below pitch floor.")
+@click.option("--pitch-ceiling-keep", type=click.FloatRange(0, 1), default=0.25, show_default=True, help="Share kept above pitch ceiling.")
+@click.option("--vowel-smoothing/--no-vowel-smoothing", default=True, show_default=True, help="Gated smoothing on held voiced vowels.")
+@click.option("--output-lpf", type=click.Choice(["auto", "on", "off"], case_sensitive=False), default="auto", show_default=True, help="13 kHz anti-aliasing low-pass + air fill (auto: on for legacy voices, off for v4.5/antialiased).")
+@click.option("--format", "export_format", type=click.Choice(["wav", "flac", "mp3", "ogg"], case_sensitive=False), default="wav", show_default=True, help="Output audio format.")
+@click.option("--device", default=None, help="Torch device override (e.g. cuda:0 or cpu).")
+def causal_infer(**kwargs):
+    """Convert prerecorded audio (file or folder) with a CausalVC voice."""
+    msg, _ = run_causal_infer_script(**kwargs)
+    click.echo(msg)
 
 
 @cli.command()

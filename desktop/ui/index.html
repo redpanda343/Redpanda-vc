@@ -115,7 +115,7 @@
             <fieldset id="infer-fields" disabled>
               <div class="panel-heading"><h2>Audio conversion</h2><div class="inline-controls"><button id="refresh-catalog" type="button">Refresh models</button><label class="check"><input type="checkbox" name="batch"> Folder mode</label></div></div>
               <div class="grid two">
-                <label class="field">Voice model<span class="path"><input name="model_path" list="models" placeholder="Choose a voice" required><button type="button" data-pick="voice" data-field="model_path">Browse</button></span></label>
+                <label class="field">Voice model<span class="path"><input name="model_path" list="models" placeholder="Choose a voice (.pth or .cvc)" required><button type="button" data-pick="voice" data-field="model_path">Browse</button></span></label>
                 <label class="field" data-infer-rvc>Feature index <small>Optional</small><span class="path"><input name="index_path" list="indexes" placeholder="Choose an index"><button type="button" data-pick="index" data-field="index_path">Browse</button></span></label>
                 <label class="field"><span id="input-caption">Input audio</span><span class="path"><input name="input" required placeholder="Choose an audio file"><button id="infer-input-picker" type="button" data-pick="audio" data-field="input">Browse</button></span></label>
                 <label class="field"><span id="output-caption">Save as</span><span class="path"><input name="output" placeholder="Next to the input"><button id="infer-output-picker" type="button" data-pick="save" data-field="output">Browse</button></span></label>
@@ -136,6 +136,22 @@
                   <label class="field">Seed<input type="number" name="seed" min="0" max="2147483647" value="0"></label>
                   <label class="check"><input type="checkbox" name="split_audio"> Split long audio</label>
                 </div>
+              </details>
+              <details data-infer-causal hidden>
+                <summary>Advanced settings</summary>
+                <div class="grid three details-content">
+                  <label class="field">Input gain (dB)<input type="number" name="input_gain_db" min="-24" max="24" step="0.5" value="0"></label>
+                  <label class="field">Output gain (dB)<input type="number" name="output_gain_db" min="-24" max="24" step="0.5" value="0"></label>
+                  <label class="field">Gate (dB)<input type="number" name="threshold" min="-60" max="0" step="0.1" value="-60"></label>
+                  <label class="field">Pitch offset (Hz)<input type="number" name="pitch_offset_hz" min="-300" max="300" step="1" value="0"></label>
+                  <label class="field">Pitch floor (Hz)<input type="number" name="pitch_floor_hz" min="0" max="500" step="1" value="0"></label>
+                  <label class="field">Pitch ceiling (Hz)<input type="number" name="pitch_ceiling_hz" min="0" max="1000" step="1" value="0"></label>
+                  <label class="field">Share below floor<input type="number" name="pitch_floor_keep" min="0" max="1" step="0.01" value="0.25"></label>
+                  <label class="field">Share above ceiling<input type="number" name="pitch_ceiling_keep" min="0" max="1" step="0.01" value="0.25"></label>
+                  <label class="field">Output low-pass<select name="output_lpf"><option value="auto">Auto</option><option value="on">On</option><option value="off">Off</option></select></label>
+                  <label class="check"><input type="checkbox" name="vowel_smoothing" checked> Vowel smoothing</label>
+                </div>
+                <p class="hint">Auto low-pass turns on for legacy voices and off for v4.5 antialiased voices. Set floor or ceiling to 0 Hz to disable.</p>
               </details>
               <div class="actions"><button class="primary" type="submit">Convert audio</button><button id="infer-result" type="button" hidden>Open output</button></div>
             </fieldset>

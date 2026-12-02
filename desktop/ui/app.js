@@ -569,6 +569,7 @@ function toggleVoiceFields(form, isCausal) {
   field(form, "pitch").step = isCausal ? "0.1" : "1";
   if (form === infer) {
     form.querySelectorAll("[data-infer-rvc]").forEach(element => { element.hidden = isCausal; });
+    form.querySelectorAll("[data-infer-causal]").forEach(element => { element.hidden = !isCausal; });
   } else {
     form.querySelectorAll("[data-rt-rvc]").forEach(element => { element.hidden = isCausal; });
     form.querySelectorAll("[data-rt-causal]").forEach(element => { element.hidden = !isCausal; });
