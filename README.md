@@ -4,51 +4,39 @@
 
 # Redpanda VC
 
-A desktop app and browser WebUI for RVC and Casual Voice Changer training, file conversion, and realtime voice conversion. The Tauri (Rust) app renders the interface in the system WebView and runs the Python voice engines locally.
+Desktop app, browser WebUI, and CLI for local **RVC** (`.pth`) and **Causal Voice Changer** (`.cvc`) training, audio conversion, and realtime voice conversion.
 
-## Desktop
+## Features
 
-Open `Redpanda.exe` on Windows or `redpanda` on Linux. The executable includes the UI and engine source. When launched standalone, it prepares its portable folder layout (`runtime/`, `assets/`, `datasets/`, `models/`, and `logs/`) beside the executable and bootstraps portable Python 3.12 + PyTorch via `uv` into `runtime/` on first run (auto-detecting NVIDIA CUDA or CPU). A build inside a source checkout reuses that checkout directly.
+- **Inference** — Convert single files or folders with `.pth` or `.cvc` models.
+- **Training** — Train RVC models (preprocess, extract, train, index) or fine-tune `.cvc` voices.
+- **Realtime** — Live microphone conversion for RVC and CVC with optional RNNoise denoising.
+- **TensorBoard** — Built-in training metrics dashboard.
 
-- **Inference** converts an audio file or folder using a `.pth` or `.cvc` voice.
-- **Training** runs the full RVC workflow (preprocessing, feature extraction, training, and index building), or resumes an existing prepared run when the dataset folder is left blank. RVC precision (`fp16`, `bf16`, `fp32`) and model author live under **Advanced settings**. Switch to **Casual Voice Changer** to fine-tune a `.cvc` voice.
-- **Realtime** accepts RVC and CVC voices with optional Xiph RNNoise input noise reduction. Choose input, output, and optional monitor devices. CVC uses a 48 kHz audio route and loads pitch, gain, gate, and index settings saved with the voice. Legacy `.causalvc.json` and `.nextvc.json` voices work with their accompanying weights.
-- **TensorBoard** displays live training metrics directly inside the app, with a button to open the same dashboard in your browser.
+## Quick Start
 
-The HiFi-GAN training weights download in the background at startup. The CVC pretrained base downloads when first needed. Existing CVC weights can be reused by setting `CAUSALVC_WEIGHTS` to the weights folder. The upstream project marks the default base and its fine-tunes for noncommercial use.
+### Desktop App
+Run `Redpanda.exe` (Windows) or `redpanda` (Linux). First launch bootstraps Python + PyTorch automatically.
 
-### Build from source
-
-Use Rust stable, the Visual Studio C++ Build Tools, and WebView2 on Windows. On Debian or Ubuntu, install `build-essential`, `pkg-config`, `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libxdo-dev`, `libssl-dev`, and `librsvg2-dev` to build. The Linux Python worker also uses PortAudio for realtime and FFmpeg for audio tools.
-
-~~~sh
+Build from source (Rust + WebView2 on Windows, or GTK/WebKit2GTK + PortAudio + FFmpeg on Linux):
+```sh
 cargo build --release --locked --manifest-path desktop/Cargo.toml
-~~~
+```
 
-The binary is written to `desktop/target/release/`. For source checkouts, `run-install.bat` / `run-install.sh` set up the local Python environment.
-
-## Browser WebUI
-
-Run `run-web.bat` on Windows, `run-web.sh` on Linux/macOS, or `python core.py web` to serve the exact same interface in any browser (zero Gradio, pure Python HTTP + SSE + same-port TensorBoard proxy):
-
-~~~sh
+### Browser WebUI
+Run `run-install.bat` / `run-install.sh`, then start the WebUI with `run-web.bat` / `run-web.sh` or:
+```sh
 python core.py web --host 127.0.0.1 --port 7860
-~~~
+```
+For remote access, pass `--host 0.0.0.0 --no-open --auth user:password`.
 
-For remote servers, bind `--host 0.0.0.0 --no-open --auth user:password`. File browsing and downloads are automatically restricted to the workspace when serving remotely.
-
-## CLI
-
-Run these commands from the checkout or the desktop data folder with the installed environment active.
-
-~~~sh
+### CLI
+```sh
 python core.py --help
 python core.py train --help
 python core.py infer --help
 python -m causalvc.build --help
-~~~
-
-RVC runs live in `logs/`. CVC exports live in `logs/causalvc/` (standalone) or `runs/models/voice-<name>/voices/` (source checkout). Start training again under the same name with a higher step target to resume.
+```
 
 ## Credits
 
