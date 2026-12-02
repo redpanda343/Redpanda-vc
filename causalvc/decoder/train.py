@@ -11,11 +11,15 @@ reconstructs the last part of the crop from them.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import itertools
 import json
 import math
+import os
 import random
+import shutil
 import signal
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -108,6 +112,50 @@ EXPRESSIVE_TAGS = (
 )
 
 
+_UNCOMPRESSED_WAV = frozenset({"PCM_16", "PCM_24", "PCM_32", "FLOAT", "DOUBLE"})
+
+
+def _cache_wav48(path: str, cache_dir: Path) -> tuple[str, int, int, bool]:
+    """Ensure `path` is a fast-seeking 48 kHz mono WAV on local temp storage.
+
+    Uncompressed 48 kHz mono WAV files are used in place; compressed (.mp3/.ogg/.flac),
+    stereo, or non-48 kHz files are converted once so DataLoader workers skip per-crop
+    resampling and slow compressed seeking. Returns (read_path, frames, samplerate, converted).
+    """
+    info = sf.info(path)
+    if (
+        info.format == "WAV"
+        and info.samplerate == SR
+        and info.channels == 1
+        and info.subtype in _UNCOMPRESSED_WAV
+    ):
+        return path, info.frames, info.samplerate, False
+    src = Path(path)
+    st = src.stat()
+    key = hashlib.sha1(f"{src.resolve()}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:16]
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cached = cache_dir / f"{key}.wav"
+    if cached.is_file():
+        cinfo = sf.info(cached)
+        if cinfo.samplerate == SR and cinfo.channels == 1 and cinfo.frames > 0:
+            return str(cached), cinfo.frames, cinfo.samplerate, False
+    est_bytes = int(info.frames / max(1, info.samplerate) * SR * 4)
+    if shutil.disk_usage(cache_dir).free <= est_bytes + (2 << 30):
+        return path, info.frames, info.samplerate, False
+    wav, sr = sf.read(path, dtype="float32", always_2d=True)
+    w = torch.from_numpy(wav[:, 0])
+    if sr != SR:
+        w = torchaudio.functional.resample(w, sr, SR)
+    part = cached.with_name(f".{cached.name}.{os.getpid()}.part")
+    try:
+        sf.write(str(part), w.numpy(), SR, subtype="FLOAT", format="WAV")
+        part.replace(cached)
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
+    return str(cached), len(w), SR, True
+
+
 class Crops(torch.utils.data.Dataset):
     """A random speaker, a random file, a random crop, resampled to 48 kHz."""
 
@@ -135,33 +183,47 @@ class Crops(torch.utils.data.Dataset):
                     if len(frames):
                         self.prefer[str(p)] = frames
         self.file_meta: dict[str, tuple[int, int]] = {}
+        self.read_path: dict[str, str] = {}
         self.cum_weights: dict[str, list[float]] = {}
         # Weight files by duration during voice fine-tuning so mixing long and short recordings
-        # samples every second of speech evenly without slicing files on disk.
+        # samples every second of speech evenly without slicing files on disk, and pre-convert
+        # compressed or non-48 kHz files once to local 48 kHz mono WAV for fast random seeks.
         if only:
+            cache_dir = Path(tempfile.gettempdir()) / "causalvc_wav48"
+            converted = 0
             for s in self.pick:
                 name = self.names[s]
                 files = self.spk[name]
                 weights: list[float] = []
                 for p in files:
                     try:
-                        info = sf.info(p)
-                        self.file_meta[p] = (info.frames, info.samplerate)
-                        weights.append(max(info.frames / max(1, info.samplerate), 0.05))
+                        rp, frames, sr_in, did_conv = _cache_wav48(p, cache_dir)
+                        converted += int(did_conv)
+                        self.read_path[p] = rp
+                        self.file_meta[p] = (frames, sr_in)
+                        weights.append(max(frames / max(1, sr_in), 0.05))
                     except Exception:
-                        weights.append(1.0)
+                        try:
+                            info = sf.info(p)
+                            self.file_meta[p] = (info.frames, info.samplerate)
+                            weights.append(max(info.frames / max(1, info.samplerate), 0.05))
+                        except Exception:
+                            weights.append(1.0)
                 if len(weights) > 1:
                     self.cum_weights[name] = list(itertools.accumulate(weights))
+            if converted:
+                print(f"cached {converted} audio file(s) as 48 kHz mono WAV in {cache_dir}", flush=True)
 
-    def _pick_file(self, name: str, pool: list[str]) -> tuple[str, int, int]:
+    def _pick_file(self, name: str, pool: list[str]) -> tuple[str, str, int, int]:
         cum = self.cum_weights.get(name) if pool is self.spk[name] else None
         path = random.choices(pool, cum_weights=cum, k=1)[0] if cum and len(cum) == len(pool) else random.choice(pool)
+        rp = self.read_path.get(path, path)
         meta = self.file_meta.get(path)
         if meta is None:
-            info = sf.info(path)
+            info = sf.info(rp)
             meta = (info.frames, info.samplerate)
             self.file_meta[path] = meta
-        return path, meta[0], meta[1]
+        return path, rp, meta[0], meta[1]
 
     def __len__(self) -> int:
         return self.steps
@@ -174,9 +236,9 @@ class Crops(torch.utils.data.Dataset):
                 return torch.zeros(n), s
             # Release-into-silence crop: speech that fades cleanly to exact 0 halfway through the clip.
             name = self.names[s]
-            path, frames, sr_in = self._pick_file(name, self.spk[name])
+            _path, rp, frames, sr_in = self._pick_file(name, self.spk[name])
             want = int(self.seconds * sr_in)
-            wav, sr = sf.read(path, start=random.randint(0, max(0, frames - want)), frames=want, dtype="float32", always_2d=True)
+            wav, sr = sf.read(rp, start=random.randint(0, max(0, frames - want)), frames=want, dtype="float32", always_2d=True)
             wav = torch.from_numpy(wav[:, 0])
             if sr != SR:
                 wav = torchaudio.functional.resample(wav, sr, SR)
@@ -193,7 +255,7 @@ class Crops(torch.utils.data.Dataset):
             name = self.names[s]
             exp = self.expressive.get(name)
             pool = exp if exp and random.random() < 0.40 else self.spk[name]
-            path, frames, sr_in = self._pick_file(name, pool)
+            path, rp, frames, sr_in = self._pick_file(name, pool)
             want = int(self.seconds * sr_in)
             start = random.randint(0, max(0, frames - want))
             pref = self.prefer.get(str(path))
@@ -207,7 +269,7 @@ class Crops(torch.utils.data.Dataset):
                     if not mask[a:b].any():
                         break
                     start = random.randint(0, max(0, frames - want))
-            wav, sr = sf.read(path, start=start, frames=want, dtype="float32", always_2d=True)
+            wav, sr = sf.read(rp, start=start, frames=want, dtype="float32", always_2d=True)
             wav = torch.from_numpy(wav[:, 0])
             if sr != SR:
                 wav = torchaudio.functional.resample(wav, sr, SR)
