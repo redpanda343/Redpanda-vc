@@ -79,11 +79,13 @@ def add_noise(wav: torch.Tensor, share: float = 0.6, silent: float = 0.12, sr: i
                 k = int(u(0.003, 0.09) * sr)
                 at = int(u(0, n - k))
                 burst = torch.randn(k, device=dev) * torch.exp(-torch.arange(k, device=dev) / (k / u(3, 8)))
-                f = torch.fft.rfftfreq(k, 1 / sr, device=dev)
+                # Power-of-2 FFT avoids cuFFT plan-cache thrashing on unrounded random burst lengths.
+                nfft = 1 << (k - 1).bit_length()
+                f = torch.fft.rfftfreq(nfft, 1 / sr, device=dev)
                 lo = 10 ** u(1.6, 3.5)
-                spec = torch.fft.rfft(burst)
+                spec = torch.fft.rfft(burst, n=nfft)
                 spec[(f < lo) | (f > min(lo * u(2, 10), 14000.0))] = 0
-                burst = torch.fft.irfft(spec, k)
+                burst = torch.fft.irfft(spec, n=nfft)[:k]
                 inp[i, at : at + k] += burst / burst.abs().max().clamp_min(1e-6) * 10 ** (u(-35, -3) / 20)
     return inp.clamp(-1.0, 1.0), target
 

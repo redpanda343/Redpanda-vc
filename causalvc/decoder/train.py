@@ -884,8 +884,13 @@ def main(on_save=None, *, stop_file=None, default_base_reg=0.0) -> None:
     }
     gen, disc, mel_loss = Decoder(len(spk), **cfg).to(dev), Discriminators(args.disc).to(dev), MelLoss(f_max=f_max).to(dev)
     print(f"generator {sum(p.numel() for p in gen.parameters()) / 1e6:.1f}M params", flush=True)
-    opt_g = torch.optim.AdamW(generator_groups(gen, args), args.lr, betas=(0.8, 0.99))
-    opt_d = torch.optim.AdamW(disc.parameters(), args.lr, betas=(0.8, 0.99))
+    use_fused = "cuda" in str(dev) and torch.cuda.is_available() and not torch.cuda.get_device_name(dev).endswith("[ZLUDA]")
+    try:
+        opt_g = torch.optim.AdamW(generator_groups(gen, args), args.lr, betas=(0.8, 0.99), fused=use_fused)
+        opt_d = torch.optim.AdamW(disc.parameters(), args.lr, betas=(0.8, 0.99), fused=use_fused)
+    except (RuntimeError, TypeError):
+        opt_g = torch.optim.AdamW(generator_groups(gen, args), args.lr, betas=(0.8, 0.99))
+        opt_d = torch.optim.AdamW(disc.parameters(), args.lr, betas=(0.8, 0.99))
     step = 0
     saved_ema = None
     if args.resume and last.exists():
@@ -973,7 +978,8 @@ def main(on_save=None, *, stop_file=None, default_base_reg=0.0) -> None:
     for _ in range(step):
         sch_g.step(), sch_d.step()
 
-    base_anchor: list[tuple[torch.nn.Parameter, torch.Tensor]] = []
+    anchor_params: list[torch.nn.Parameter] = []
+    anchor_refs: list[torch.Tensor] = []
     anchor_numel = 0
     if args.base_reg > 0 and args.init:
         ref_gen = torch.load(args.init, map_location=dev)["generator"]
@@ -981,11 +987,12 @@ def main(on_save=None, *, stop_file=None, default_base_reg=0.0) -> None:
             if pname.startswith(("speaker.", "pre_cond.", "post.")) or ".cond." in pname:
                 continue
             if pname in ref_gen and ref_gen[pname].shape == param.shape:
-                base_anchor.append((param, ref_gen[pname].detach().float().clone()))
+                anchor_params.append(param)
+                anchor_refs.append(ref_gen[pname].detach().to(dtype=param.dtype).clone())
                 anchor_numel += param.numel()
         del ref_gen
         if anchor_numel:
-            print(f"L2-SP base anchor active on {len(base_anchor)} shared tensors ({anchor_numel / 1e6:.1f}M params, weight={args.base_reg})", flush=True)
+            print(f"L2-SP base anchor active on {len(anchor_params)} shared tensors ({anchor_numel / 1e6:.1f}M params, weight={args.base_reg})", flush=True)
 
     silence_share = (0.06 if args.expressive else 0.0) if args.silence_share < 0 else args.silence_share
     loader_gen = torch.Generator().manual_seed(args.seed) if args.seed is not None else None
@@ -1167,10 +1174,6 @@ def main(on_save=None, *, stop_file=None, default_base_reg=0.0) -> None:
                 loss_sil = (fake_f.abs().mean(-1) * silent_mask).sum() / silent_mask.sum().clamp_min(1.0)
                 loss_g = loss_g + 40.0 * loss_sil
                 log["sil"] = log.get("sil", 0.0) + loss_sil.item() / 100
-        if base_anchor:
-            loss_reg = sum((p.float() - p0).pow(2).sum() for p, p0 in base_anchor) / anchor_numel
-            loss_g = loss_g + args.base_reg * loss_reg
-            log["reg"] = log.get("reg", 0.0) + loss_reg.item() / 100
         if args.energy_loss:
             loss_en = energy_loss(fake, real)
             loss_g = loss_g + args.energy_loss * loss_en
@@ -1194,6 +1197,17 @@ def main(on_save=None, *, stop_file=None, default_base_reg=0.0) -> None:
                 log["creak"] = log.get("creak", 0.0) + creak / 100  # share of the compared frames that are creak
         opt_g.zero_grad(set_to_none=True)
         loss_g.backward()
+        if anchor_params:
+            with torch.no_grad():
+                diffs = torch._foreach_sub(anchor_params, anchor_refs)
+                grads = []
+                for p in anchor_params:
+                    if p.grad is None:
+                        p.grad = torch.zeros_like(p)
+                    grads.append(p.grad)
+                torch._foreach_add_(grads, diffs, alpha=2.0 * args.base_reg / anchor_numel)
+                loss_reg = torch.stack(torch._foreach_norm(diffs)).pow(2).sum() / anchor_numel
+                log["reg"] = log.get("reg", 0.0) + loss_reg.item() / 100
         disc.requires_grad_(True)
         opt_g.step()
         if ema is not None:
