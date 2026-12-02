@@ -151,7 +151,7 @@ class SpecLoss(nn.Module):
     stay narrower than the harmonic spacing at every frequency, so noise between
     high harmonics is penalised directly."""
 
-    def __init__(self, ffts: tuple[int, ...] = (1024, 2048, 4096), sr: int = 48000, f_max: float | None = None):
+    def __init__(self, ffts: tuple[int, ...] = (512, 1024, 2048, 4096), sr: int = 48000, f_max: float | None = None):
         super().__init__()
         self.ffts, self.sr, self.f_max = ffts, sr, f_max
         for n in ffts:
@@ -166,6 +166,42 @@ class SpecLoss(nn.Module):
                 a, b = a[:, :top], b[:, :top]
             loss = loss + F.l1_loss(torch.log(a.clamp_min(1e-4)), torch.log(b.clamp_min(1e-4)))
         return loss / len(self.ffts)
+
+
+class TiltLoss(nn.Module):
+    """L1 on each voiced frame's spectral balance: the log power of the fundamental (within f0/2 of it) and of
+    fixed bands up to 8 kHz, each against the frame's total from 80 Hz to 8 kHz. Power is averaged over
+    ``smooth`` frames before the log, so a noise-like band has no reason to sit low. The frame-wise log-spectrum
+    losses left held vowels a few dB too strong at 2.5-3.5 kHz with a weak fundamental ("tinny"), and EnergyLoss
+    only holds the segment's long-term average; this holds the balance within each vowel."""
+
+    EDGES = (300, 700, 1500, 2500, 3500, 5000, 8000)
+
+    def __init__(self, sr: int = 48000, n_fft: int = 2048, hop: int = 480, smooth: int = 5):
+        super().__init__()
+        self.n_fft, self.hop, self.smooth = n_fft, hop, smooth
+        self.register_buffer("window", torch.hann_window(n_fft), persistent=False)
+        f = torch.arange(n_fft // 2 + 1, dtype=torch.float32) * (sr / n_fft)
+        self.register_buffer("freqs", f, persistent=False)
+        cols = [(f >= lo) & (f < hi) for lo, hi in zip(self.EDGES[:-1], self.EDGES[1:])] + [(f >= 80) & (f < self.EDGES[-1])]
+        self.register_buffer("bank", torch.stack(cols, -1).float(), persistent=False)
+
+    def balance(self, x: torch.Tensor, f0: torch.Tensor) -> torch.Tensor:
+        """[B, 1, N], f0 [B, T] -> [B, T, bands + 1]: log power of H1 and each band against the total."""
+        t = f0.shape[1]
+        P = torch.stft(x.squeeze(1).float(), self.n_fft, self.hop, window=self.window, return_complex=True).abs().pow(2)
+        P = P.transpose(1, 2)[:, :t]  # [B, T, F]
+        f = f0[:, :t, None].float()
+        h1 = ((self.freqs > 0.5 * f) & (self.freqs < 1.5 * f)).float()
+        E = torch.cat([(P * h1).sum(-1, keepdim=True), P @ self.bank], -1)  # [B, T, 1 + bands + total]
+        E = F.avg_pool1d(E.transpose(1, 2), self.smooth, 1, self.smooth // 2, count_include_pad=False).transpose(1, 2)
+        return torch.log(E[..., :-1] + 1e-6) - torch.log(E[..., -1:] + 1e-6)
+
+    def forward(self, fake: torch.Tensor, real: torch.Tensor, f0: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        """fake, real [B, 1, N] at 48 kHz; f0 (Hz, 0 unvoiced) and weight [B, T] for the same 10 ms frames."""
+        d = (self.balance(fake, f0) - self.balance(real, f0)).abs().mean(-1)
+        w = weight[:, : d.shape[1]] * (f0[:, : d.shape[1]] > 0)
+        return (d * w).sum() / w.sum().clamp_min(1.0)
 
 
 class EnergyLoss(nn.Module):

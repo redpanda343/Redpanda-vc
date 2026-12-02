@@ -3,7 +3,8 @@ from threading import Lock
 import numpy as np
 import torch
 
-from causalvc.limiter import soft_clip
+from causalvc.limiter import PeakLimiter
+from causalvc.lowpass import OutputLowPass
 from causalvc.noise_gate import NoiseGate
 from causalvc.realtime_backend import CausalVC, SAMPLE_RATE
 from causalvc.treble_softener import DELAY_SECONDS, TrebleSoftener
@@ -25,9 +26,15 @@ class CausalRealtime:
             *(settings[key] for key in PITCH_MAP_DEFAULTS),
             cuda_graphs=True,
             index_rate=settings["index_rate"],
+            vowel_smoothing=settings.get("vowel_smoothing"),
         )
         self.gate = NoiseGate(SAMPLE_RATE)
         self.softener = TrebleSoftener()
+        lpf_enabled = settings.get("output_lpf")
+        if lpf_enabled is None:
+            lpf_enabled = not self.voice.is_antialiased
+        self.lowpass = OutputLowPass(SAMPLE_RATE, enabled=bool(lpf_enabled))
+        self.limiter = PeakLimiter(SAMPLE_RATE)
 
     @property
     def delay_seconds(self):
@@ -40,6 +47,8 @@ class CausalRealtime:
         frames = max(1, round(self.settings["block_time"] * SAMPLE_RATE / multiple)) * multiple
         self.gate.reset()
         self.softener = TrebleSoftener()
+        self.lowpass.reset()
+        self.limiter.reset()
         self.voice.warm(frames)
         return frames
 
@@ -47,7 +56,8 @@ class CausalRealtime:
         with self.lock:
             block = self.gate.process(samples, self.settings["threshold"])
             output = self.voice.process(torch.from_numpy(block).to(self.device)).cpu().numpy()
-            return self.softener.process(output)
+            output = self.softener.process(output)
+            return self.lowpass.process(output)
 
     def change_pitch(self, pitch):
         with self.lock:
@@ -61,6 +71,6 @@ class CausalRealtime:
         with self.lock:
             self.voice.change_pitch_map(*(self.settings[key] for key in PITCH_MAP_DEFAULTS))
 
-    @staticmethod
-    def output_gain(samples, gain):
-        return soft_clip(samples * np.float32(gain))
+    def output_gain(self, samples, gain):
+        with self.lock:
+            return self.limiter.process(samples * np.float32(gain))

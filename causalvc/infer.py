@@ -9,7 +9,7 @@ from __future__ import annotations
 import torch
 import torchaudio
 
-from causalvc.decoder.model import FRAME, SR, Decoder, loudness, pitch_sync_loudness, tone
+from causalvc.decoder.model import FRAME, SR, Decoder, aperiodicity, envelope, loudness, pitch_sync_loudness, relative_env, tone
 from causalvc.encoder.model import StreamingEncoder
 from causalvc.pitch import Rmvpe
 
@@ -25,16 +25,23 @@ _RES16: dict[str, torchaudio.transforms.Resample] = {}
 
 
 @torch.no_grad()
-def extract_all(enc: StreamingEncoder, rmvpe: Rmvpe, wav48: torch.Tensor):
-    """[B, N] at 48 kHz -> content [B, Tc, C], f0 [B, T], voicing [B, T], loudness [B, T]."""
+def extract_all(enc: StreamingEncoder | None, rmvpe: Rmvpe | None, wav48: torch.Tensor, pitch: bool = True,
+                content: bool = True):
+    """[B, N] at 48 kHz -> content [B, Tc, C], f0 [B, T], voicing [B, T], loudness [B, T] (f0 and voicing
+    None with `pitch=False`; content None with `content=False`)."""
+    want_content = content
     dev_key = str(wav48.device)
     res = _RES16.get(dev_key)
     if res is None:
         res = torchaudio.transforms.Resample(SR, 16000).to(wav48.device)
         _RES16[dev_key] = res
     wav16 = res(wav48)
-    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=wav48.is_cuda and isinstance(enc, StreamingEncoder)):
-        content = enc.encode(wav16).float()
+    content = None
+    if want_content:
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=wav48.is_cuda and isinstance(enc, StreamingEncoder)):
+            content = enc.encode(wav16).float()
+    if not pitch:
+        return content, None, None, loudness(wav48)
     if hasattr(rmvpe, "pitch_and_voicing"):
         f0, voicing = rmvpe.pitch_and_voicing(wav16)
     else:
@@ -73,6 +80,7 @@ class CausalVC:
 
             self.enc = load_encoder(encoder_path(encoder or ckpt.get("encoder")), device)
         self.dec = Decoder(len(self.speakers), **ckpt["cfg"])
+        self.tone_ref = ckpt.get("tone_ref")  # what the tone lift aims for (None: stream.REF_TONE)
         self.dec.load_state_dict(ckpt["generator"])
         self.dec.to(device).eval()
         if pitch:  # causal tracker instead of whole-file RMVPE
@@ -107,8 +115,12 @@ class CausalVC:
 
         n_fr = min(f0.shape[1], loud.shape[1])
         f0, voicing = f0[:, :n_fr], voicing[:, :n_fr]
+        # the input's own pitch, before any shift
+        breath = aperiodicity(x, f0, causal=self.dec.causal_aper, edges=self.dec.source.breath_edges) if self.dec.source.aper else None
         loud = pitch_sync_loudness(x[:, : n_fr * FRAME], f0)
-        tn = normalize_tone(tone(x)[0, :n_fr], loud[0], f0[0])[0][None] if self.dec.tone is not None else None
+        tn = normalize_tone(tone(x)[0, :n_fr], loud[0], f0[0], ref=None if self.tone_ref is None else torch.tensor(self.tone_ref, dtype=torch.float32, device=x.device))[0][None] if self.dec.tone is not None else None
+        # the input's envelope relative to its own running mean, as a stream measures it (before any pitch shift)
+        env = relative_env(envelope(x)[0, :n_fr], f0[0], loud[0])[0][None] if self.dec.rel_env is not None else None
         f0 = map_f0(
             smooth_f0(f0[0])[0],
             2.0 ** (semitones / 12.0),
@@ -120,13 +132,13 @@ class CausalVC:
         )[None]
         enc_hz = 100 if getattr(self.enc, "hop", 320) == 160 else 50
         v_in = voicing if self.dec.expressive else None
-        h, g = self.dec.features(content, f0, loud, spk, tone=tn, content_hz=enc_hz, voicing=v_in)
+        h, g = self.dec.features(content, f0, loud, spk, tone=tn, content_hz=enc_hz, voicing=v_in, env=env)
         if self.hsmooth:
             k = self.hsmooth
             h = torch.nn.functional.avg_pool1d(torch.nn.functional.pad(h, (k, k), mode="replicate"), 2 * k + 1, 1)
         th = h.shape[-1]
         reg = self.dec.register_vec(f0[:, :th], None if v_in is None else v_in[:, :th]) if self.dec.reg_cond is not None else None
-        exc = self.dec.source(f0[:, :th], voicing=None if v_in is None else v_in[:, :th])
+        exc = self.dec.source(f0[:, :th], voicing=None if v_in is None else v_in[:, :th], ap=None if breath is None else breath[:, :th])
         y = self.dec.generate(h, g, exc, reg=reg)[0, 0]
         return torch.nn.functional.pad(y, (0, max(0, n - len(y))))[:n]
 

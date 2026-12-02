@@ -41,7 +41,7 @@ python -m causalvc.build --help
 ## Credits
 
 - [Applio](https://github.com/IAHispano/Applio)
-- [Causal Voice Changer v0.4.0](https://github.com/mojowozo/Causal-Voice-Changer/tree/50dce9236854fef17f550571413367217e235155) by Mojobones (MIT)
+- [Causal Voice Changer v0.4.5](https://github.com/mojowozo/Causal-Voice-Changer/tree/4e9898e9d219d1e6b945346e326cc8a42321a1be) by Mojobones (MIT)
 - [ContentVec](https://github.com/auspicious3000/contentvec/)
 - [FireRedVAD](https://github.com/FireRedTeam/FireRedVAD)
 - [Retrieval-based-Voice-Conversion-WebUI](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI)

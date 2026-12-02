@@ -27,15 +27,19 @@ FILES = {
 }
 
 
-# The base a voice is built from: one zip holding these four files (checksums are of the files, not the zip).
-BASE_URL = os.environ.get("CAUSALVC_BASE_URL", "https://huggingface.co/buckets/Mojobigbones/cvc/resolve/causalvc-base-v4-100hz.zip?download=true")
-BASE_NAME = "causalvc-base"
+# The v4.5 base a voice is built from: one zip holding these four files (checksums are of the files, not the zip).
+# The 24 kHz upsampler keeps up to 5.3 kHz and blocks its mirror images, with steady breath noise above 4 kHz.
+BASE_URL = os.environ.get("CAUSALVC_BASE_URL", "https://huggingface.co/buckets/Mojobigbones/cvc/resolve/causalvc-base-v4.5.zip?download=true")
+BASE_NAME = "causalvc-base-v4.5"
 BASE_FILES = {
-    "last.pt": "e8f2fd8cf7fb61b68a454f73d1faea479d8a923aef7dd5242119a216d9ff6f61",
+    "last.pt": "8c3253b311e724454eebd11e64b8470c734a6bd12aaba70e7e1e24cc2ee470d3",
     "encoder.pt": "4b7d7fe78fe01a94648eaf3216e2a14004da8bd09caf7ae0c6661a3251c26693",
     "pitch.pt": "a4c3f1098cd8592233203129059c93857d8575407edc05faee5b47af0b999636",
-    "args.json": "e39434d48669e6d63a659214df69be7a3f2378c17163e8e3b85dadc6d5f655b2",
+    "args.json": "db2ffca0a09e5e83517c6155e987abdf6c4f80ae210fe7942a0835a7bc2e4756",
 }
+
+# Redpanda trains on the v4.5 base by default (older checkpoints remain supported for inference/streaming).
+PRETRAINED_BASES: dict[str, tuple[str, str, dict[str, str]]] = {}
 
 
 def sha256(path: Path) -> str:
@@ -79,47 +83,66 @@ def ensure(name: str) -> Path:
     return path
 
 
-def base_folder() -> Path:
-    return FOLDER / BASE_NAME
+def base_folder(name: str = "default") -> Path:
+    if name in ("default", "v4.5"):
+        return FOLDER / BASE_NAME
+    if name in PRETRAINED_BASES:
+        return FOLDER / PRETRAINED_BASES[name][0]
+    raise KeyError(f"unknown pretrained base: {name}")
 
 
-def ensure_base() -> Path:
-    """Folder holding the base (last.pt, args.json, encoder.pt, pitch.pt), downloaded and unpacked on first use."""
+def ensure_base(name: str = "default") -> Path:
+    """Folder holding the pretrained base (last.pt, args.json, encoder.pt, pitch.pt), downloaded on first use."""
     FOLDER.mkdir(parents=True, exist_ok=True)
     with FileLock(FOLDER / ".base.lock"):
-        return _ensure_base()
+        return _ensure_base(name)
 
 
-def _ensure_base() -> Path:
-    folder = base_folder()
-    if all((folder / name).is_file() for name in BASE_FILES) and (
-        not BASE_URL or sha256(folder / "args.json") == BASE_FILES["args.json"]
+def _ensure_base(name: str = "default") -> Path:
+    if name in ("default", "v4.5"):
+        folder, url, files, archive_name = base_folder(), BASE_URL, BASE_FILES, f"{BASE_NAME}.zip"
+    elif name in PRETRAINED_BASES:
+        sub, url, files = PRETRAINED_BASES[name]
+        folder, archive_name = FOLDER / sub, f"{sub}.zip"
+    else:
+        sys.exit(f"unknown pretrained base '{name}'")
+
+    if all((folder / f).is_file() for f in files) and (
+        not url or sha256(folder / "args.json") == files["args.json"]
     ):
         return folder
-    if not BASE_URL:
+    if not url:
         sys.exit(f"the base is not in {folder} and no download address is set (CAUSALVC_BASE_URL)")
-    archive = FOLDER / f"{BASE_NAME}.zip"
-    download(BASE_URL, archive, f"{BASE_NAME}.zip")
+    archive = FOLDER / archive_name
+    download(url, archive, archive_name)
     folder.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(archive) as z:
         # Take only the expected files, by name, wherever they sit in the archive; nothing else is written.
         members = {Path(m.filename).name: m for m in z.infolist() if not m.is_dir()}
-        missing = [name for name in BASE_FILES if name not in members]
+        missing = [f for f in files if f not in members]
         if missing:
             sys.exit(f"{archive.name} does not contain {', '.join(missing)}")
-        for name, digest in BASE_FILES.items():
-            print(f"unpacking {name}", flush=True)
-            with z.open(members[name]) as src, open(folder / name, "wb") as dst:
+        for fname, digest in files.items():
+            print(f"unpacking {fname}", flush=True)
+            with z.open(members[fname]) as src, open(folder / fname, "wb") as dst:
                 while chunk := src.read(1 << 20):
                     dst.write(chunk)
-            if sha256(folder / name) != digest:
-                (folder / name).unlink()
-                sys.exit(f"{name} in {archive.name} does not match its expected checksum; it was not kept")
+            if sha256(folder / fname) != digest:
+                (folder / fname).unlink()
+                sys.exit(f"{fname} in {archive.name} does not match its expected checksum; it was not kept")
     archive.unlink()
     return folder
 
 
-if __name__ == "__main__":  # python -m causalvc.weights : fetch everything now (setup)
-    for name in FILES:
+#: What each app needs (scripts/setup.sh and setup.bat pass the app's name). Every voice runs on the
+#: base's encoder and pitch tracker; RMVPE only labels training audio.
+NEEDS = {"realtime": (), "training": tuple(FILES)}
+
+
+if __name__ == "__main__":  # python -m causalvc.weights [realtime|training] : fetch them now (setup)
+    app = sys.argv[1] if len(sys.argv) > 1 else "training"
+    if app not in NEEDS:
+        sys.exit(f"usage: python -m causalvc.weights [{'|'.join(NEEDS)}]")
+    for name in NEEDS[app]:
         print(ensure(name))
     print(ensure_base())

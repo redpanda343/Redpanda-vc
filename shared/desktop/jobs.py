@@ -530,7 +530,9 @@ class Jobs:
 
         name = model_name(args.get("name"))
         base = str(args.get("base") or "default").strip().strip('"')
-        if base != "default":
+        if base in ("default", "v4.5"):
+            base = "default"
+        else:
             base_path = Path(base).expanduser()
             if not base_path.exists():
                 for parent in (MODELS / "custom-base", ROOT / "custom-base"):

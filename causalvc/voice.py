@@ -69,7 +69,7 @@ SHARED_LOCAL = {
 
 def shared(name: str) -> Path:
     """The content encoder ("encoder.pt") or pitch tracker ("pitch.pt") every voice uses."""
-    from causalvc.weights import BASE_FILES, BASE_URL, base_folder, ensure_base, sha256
+    from causalvc.weights import BASE_FILES, BASE_URL, FOLDER, base_folder, ensure_base, sha256
 
     for rel in SHARED_LOCAL[name]:  # a locally trained network first, else the downloaded base
         path = ROOT / rel
@@ -80,6 +80,11 @@ def shared(name: str) -> Path:
         not BASE_URL or not (base / "args.json").is_file() or sha256(base / "args.json") == BASE_FILES["args.json"]
     ):
         return base / name
+    # Reuse identical encoder.pt / pitch.pt from a previously downloaded v4 base folder without re-downloading.
+    legacy = FOLDER / "causalvc-base" / name
+    expected = BASE_FILES.get(name)
+    if legacy.is_file() and (not expected or sha256(legacy) == expected):
+        return legacy
     return ensure_base() / name
 
 
@@ -140,7 +145,9 @@ def slim_decoder(decoder, speaker: str) -> dict:
     index = ck["speakers"].index(speaker)
     generator = dict(ck["generator"])
     generator["speaker.weight"] = generator["speaker.weight"][index : index + 1].clone()
-    return {"generator": generator, "cfg": ck["cfg"], "speakers": [speaker], "step": ck.get("step", 0), "encoder": "encoder.pt"}
+    return {"generator": generator, "cfg": ck["cfg"], "speakers": [speaker], "step": ck.get("step", 0), "encoder": "encoder.pt",
+            **({"tone_ref": ck["tone_ref"]} if ck.get("tone_ref") else {}),
+            **({"tone_ref_from": ck["tone_ref_from"]} if ck.get("tone_ref") and ck.get("tone_ref_from") else {})}
 
 
 def read_description(description: Path) -> tuple[dict, list[Path], Path]:
@@ -175,16 +182,20 @@ def export(decoder, speaker: str, folder, name: str | None = None) -> Path:
 
 
 def write_cvc(target, name: str, speaker: str, decoder_bytes: bytes, settings: bytes | None = None,
-              runtime: str | None = None, parts: dict | None = None, index: bytes | None = None) -> Path:
+              runtime: str | None = None, parts: dict | None = None, index: bytes | None = None,
+              build: dict | None = None) -> Path:
     """Write a .cvc file atomically (a half-written file never has the final name).
 
     `parts` maps "encoder"/"pitch" to a voice's own network file, for one that doesn't use the shared ones;
-    `index` is the voice's index.pt (causalvc.index)."""
+    `index` is the voice's index.pt (causalvc.index); `build` what voice.json records about how it was built
+    (causalvc.upgrades.build_record)."""
     target = Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
     meta = {"format": CVC_FORMAT, "version": CVC_VERSION, "name": name, "decoder": CVC_DECODER, "speaker": speaker}
     if runtime:
         meta["runtime"] = runtime
+    if build:
+        meta["build"] = build
     parts = parts or {}
     for key in parts:
         meta[key] = CVC_PARTS[key]
@@ -204,7 +215,7 @@ def write_cvc(target, name: str, speaker: str, decoder_bytes: bytes, settings: b
 
 
 def export_cvc(decoder, speaker: str, target, name: str | None = None, index: bytes | None = None,
-               parts: dict | None = None) -> Path:
+               parts: dict | None = None, build: dict | None = None) -> Path:
     """Write a .cvc voice from a decoder checkpoint (with `index`, its index.pt); returns its path."""
     import torch
 
@@ -213,7 +224,7 @@ def export_cvc(decoder, speaker: str, target, name: str | None = None, index: by
         parts = own_parts({}, [decoder.parent, ROOT], decoder)
     buffer = io.BytesIO()
     torch.save(slim_decoder(decoder, speaker), buffer)
-    return write_cvc(target, name or voice_name(target), speaker, buffer.getvalue(), parts=parts, index=index)
+    return write_cvc(target, name or voice_name(target), speaker, buffer.getvalue(), parts=parts, index=index, build=build)
 
 
 def folder_to_cvc(path, target, settings: bool = True, name: str | None = None) -> Path:
@@ -276,7 +287,7 @@ def own_parts(spec: dict, bases: list[Path], decoder) -> dict:
     path the checkpoint recorded. Compared with the shared files already on this machine, so
     nothing is downloaded."""
     import torch
-    from causalvc.weights import base_folder
+    from causalvc.weights import FOLDER, base_folder
 
     recorded = torch.load(decoder, map_location="cpu").get("encoder")
     found = {
@@ -289,7 +300,13 @@ def own_parts(spec: dict, bases: list[Path], decoder) -> dict:
             continue
         member = CVC_PARTS[key]
         shared_copies = [
-            p for p in (base_folder() / member, *(ROOT / rel for rel in SHARED_LOCAL[member])) if p.is_file()
+            p
+            for p in (
+                base_folder() / member,
+                FOLDER / "causalvc-base" / member,
+                *(ROOT / rel for rel in SHARED_LOCAL[member]),
+            )
+            if p.is_file()
         ]
         if not any(_same_file(path, copy) for copy in shared_copies):
             parts[key] = path
@@ -504,6 +521,99 @@ def pack(path, out=None) -> Path:
     return export(spec["decoder"], spec["speaker"], folder, name)
 
 
+TONE_PROBES = Path(__file__).parent / "assets" / "tone-probes"  # public-domain speech, three men and three women
+TONE_PROBE_AIM = (-17.5, -8.0)  # dB: what the probes are lifted to while being converted (a mid-dark studio voice)
+
+
+def estimate_tone_ref(path, device: str = "cuda:0") -> list[float]:
+    """A voice's usual tone estimated from the voice itself, for a voice whose recordings aren't here (a voice
+    someone shared): the bundled probe speech converted through it, lifted to TONE_PROBE_AIM, and the outputs'
+    tone measured as `tone_reference` measures recordings. The voice brings its own brightness to what it says.
+    Checked against voices whose recordings are known: about 2 dB off on average (a fixed default is about 5),
+    and a 2 dB miss moves the converted output by well under 1 dB."""
+    import tempfile
+
+    import soundfile as sf
+    import torch
+    import torchaudio
+
+    from causalvc.infer import CausalVC
+    from causalvc.stream import SR, tone_reference
+
+    probes = sorted(TONE_PROBES.glob("*.flac"))
+    if not probes:
+        raise VoiceFileError(f"the tone probes are missing ({TONE_PROBES})")
+    path = Path(path)
+    read_cvc(path)
+    with tempfile.TemporaryDirectory() as out:
+        encoder = None
+        with zipfile.ZipFile(path) as archive:
+            if CVC_PARTS["encoder"] in archive.namelist():  # the voice brings its own encoder: use it
+                encoder = str(Path(out) / "encoder.pt")
+                Path(encoder).write_bytes(archive.read(CVC_PARTS["encoder"]))
+            decoder = io.BytesIO(archive.read(CVC_DECODER))
+        try:
+            vc = CausalVC(decoder, device, encoder=encoder)
+            vc.tone_ref = list(TONE_PROBE_AIM)
+            speaker = vc.speakers[-1]
+            for i, probe in enumerate(probes):
+                x, sr = sf.read(str(probe), dtype="float32", always_2d=True)
+                x = torch.from_numpy(x.mean(1))
+                if sr != SR:
+                    x = torchaudio.functional.resample(x, sr, SR)
+                torch.manual_seed(0)
+                sf.write(str(Path(out) / f"probe-{i}.wav"), vc.convert(x, speaker, 0.0).float().cpu().numpy(), SR)
+            del vc
+            if encoder:
+                Path(encoder).unlink()  # done with it (tone_reference reads only the audio files)
+            ref = tone_reference(out, device, seconds=600.0)
+        finally:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+    if ref is None:
+        raise VoiceFileError("the voice produced no voiced speech from the probes")
+    return ref
+
+
+def _newest(paths: list[Path]) -> Path:
+    """The checkpoint with the most training steps in its name (Kira-10000s), else the last one given."""
+    import re
+
+    def steps(p: Path) -> int:
+        m = re.search(r"(\d+)s$", voice_name(p))
+        return int(m.group(1)) if m else -1
+
+    return max(enumerate(paths), key=lambda item: (steps(item[1]), item[0]))[1]
+
+
+def set_tone_ref(paths, audio=None, device: str = "cuda:0") -> list[float] | None:
+    """Store a voice's average tone in each .cvc of `paths` (checkpoints of that voice), so the runtime's tone lift
+    aims at it instead of a fixed studio tone: measured from the voice's own `audio` (causalvc.stream.tone_reference),
+    or, without it, estimated from the voice itself (`estimate_tone_ref`, from its newest checkpoint). Each file
+    records which (`tone_ref_from`: "recordings" or "estimate"). Voices made by causalvc.build already carry it."""
+    import torch
+
+    from causalvc.stream import tone_reference
+
+    paths = [Path(p) for p in paths]
+    if audio is not None:
+        ref, source = tone_reference(audio, device), "recordings"
+        if ref is None:
+            raise VoiceFileError(f"no voiced speech found in {audio}")
+    else:
+        ref, source = estimate_tone_ref(_newest(paths), device), "estimate"
+    for path in paths:
+        read_cvc(path)
+        with zipfile.ZipFile(path) as archive:
+            ck = torch.load(io.BytesIO(archive.read(CVC_DECODER)), map_location="cpu")
+        ck["tone_ref"], ck["tone_ref_from"] = ref, source
+        buffer = io.BytesIO()
+        torch.save(ck, buffer)
+        replace_member(path, CVC_DECODER, buffer.getvalue())
+        print(f"{path.name}: tone reference {ref[0]:+.1f} / {ref[1]:+.1f} dB (from its {source})", flush=True)
+    return ref
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -517,7 +627,14 @@ def main() -> None:
     u = sub.add_parser("unpack", help="install a .cvc file as a voice folder")
     u.add_argument("path", nargs="+", help=".cvc files")
     u.add_argument("--out", required=True, help="folder to put the voice folders in (e.g. realtime/models)")
+    t = sub.add_parser("tone-ref", help="measure a voice's own tone from its audio and store it in its .cvc files")
+    t.add_argument("path", nargs="+", help=".cvc files of one voice")
+    t.add_argument("--audio", help="the voice's own training audio: a file or folder (without it: estimated from the voice)")
+    t.add_argument("--device", default="cuda:0")
     a = ap.parse_args()
+    if a.cmd == "tone-ref":
+        set_tone_ref(a.path, a.audio, a.device)
+        return
     for path in a.path:
         if a.cmd == "pack":
             print(pack(path, a.out), flush=True)

@@ -8,6 +8,9 @@ Everything is time-aligned with the clean signal (the echo starts at lag 0).
 
 from __future__ import annotations
 
+import math
+import random
+
 import torch
 import torch.nn.functional as F
 
@@ -167,3 +170,74 @@ def colour(wav: torch.Tensor, share: float = 0.5, sr: int = 48000) -> torch.Tens
     rms = lambda x: x.pow(2).mean(1, keepdim=True).sqrt().clamp_min(1e-6)  # noqa: E731
     out = out * rms(wav) / rms(out)
     return (pick * out + (1 - pick) * wav).clamp(-1.0, 1.0)
+
+
+@torch.no_grad()
+def breathiness(wav: torch.Tensor, f0: torch.Tensor, share: float = 0.5, sr: int = 48000) -> torch.Tensor:
+    """Breathier or cleaner voicing on a decoder's input, so the voice's own habitual breathiness comes from
+    the speaker and not from whoever is talking: [B, N] and F0 [B, T] (Hz per 10 ms frame, 0 unvoiced) ->
+    [B, N], for `share` of the examples (the rest pass unchanged); the clean signal stays the target.
+
+    Half of those get breath: noise shaped like the voice's own smoothed spectrum, 3-16 dB under it, on
+    voiced stretches only (a breathy speaker; consonants stay as they are). The other half get cleaner:
+    each voiced sample averaged with the same point 1 pitch period before and after (2 as well where the
+    pitch is steady, so glides keep their upper harmonics), which keeps the harmonics and cancels the
+    noise between them (a pressed speaker). Everything stays time-aligned with the target."""
+    b, n = wav.shape
+    dev = wav.device
+    pick = torch.rand(b, device=dev) < share
+    if not pick.any():
+        return wav
+    add = torch.rand(b, device=dev) < 0.5
+    out = wav.clone()
+    rms = lambda x: x.pow(2).mean(1, keepdim=True).sqrt().clamp_min(1e-6)  # noqa: E731
+    f0 = f0.float()
+
+    def samples(frames: torch.Tensor) -> torch.Tensor:
+        """A per-frame 0/1 mask -> per sample, with a 10 ms crossfade at the edges."""
+        up = F.interpolate(frames[:, None], size=n, mode="nearest")
+        return F.avg_pool1d(up, 481, 1, 240, count_include_pad=False)[:, 0]
+
+    # voiced where this frame and both neighbours are
+    voiced = -F.max_pool1d(-(f0 > 0).float()[:, None], 3, 1, 1)[:, 0]
+
+    rows = (pick & add).nonzero()[:, 0]
+    if len(rows):
+        x = wav[rows]
+        win = torch.hann_window(1024, device=dev)
+        spec = torch.stft(x, 1024, 256, window=win, return_complex=True)
+        # The spectrum smoothed across about 560 Hz: the vocal tract's shape without the harmonics.
+        mag = F.avg_pool1d(spec.abs().transpose(1, 2).reshape(-1, 1, spec.shape[1]), 13, 1, 6, count_include_pad=False)
+        mag = mag.reshape(len(rows), -1, spec.shape[1]).transpose(1, 2)
+        phase = torch.rand_like(mag) * 2 * math.pi
+        noise = torch.istft(torch.polar(mag, phase), 1024, 256, window=win, length=n) * samples(voiced[rows])
+        level = torch.empty(len(rows), 1, device=dev).uniform_(3, 16)
+        y = x + noise / rms(noise) * rms(x) * 10 ** (-level / 20)
+        out[rows] = y * rms(x) / rms(y)
+
+    rows = (pick & ~add).nonzero()[:, 0]
+    if len(rows):
+        x = wav[rows]
+        hz = F.interpolate(f0[rows, None], size=n, mode="nearest")[:, 0]
+        period = sr / hz.clamp_min(50)
+        # steady: the pitch moves under 3% between the neighbouring frames
+        prev, nxt = F.pad(f0[rows], (1, 0), mode="replicate")[:, :-1], F.pad(f0[rows], (0, 1), mode="replicate")[:, 1:]
+        steady = voiced[rows] * ((nxt - prev).abs() < 0.03 * f0[rows].clamp_min(1)).float()
+        idx = torch.arange(n, device=dev, dtype=torch.float32)[None]
+
+        def at(offset: torch.Tensor) -> torch.Tensor:
+            pos = (idx + offset).clamp(0, n - 1)
+            lo = pos.floor().long()
+            frac = pos - lo
+            return torch.gather(x, 1, lo) * (1 - frac) + torch.gather(x, 1, (lo + 1).clamp_max(n - 1)) * frac
+
+        one = (x + at(-period) + at(period)) / 3
+        y = one
+        if random.random() < 0.5:
+            two = (x + at(-period) + at(period) + at(-2 * period) + at(2 * period)) / 5
+            m2 = samples(steady)
+            y = m2 * two + (1 - m2) * one
+        m = samples(voiced[rows])
+        y = m * y + (1 - m) * x
+        out[rows] = y * rms(x) / rms(y)
+    return out.clamp(-1.0, 1.0)
