@@ -6,6 +6,7 @@
 *.index
 *.mp3
 *.flac
+!causalvc/assets/tone-probes/*.flac
 *.ogg
 *.m4a
 *.bin
