@@ -41,7 +41,7 @@ import shared.zluda
 from rvc.algorithm import commons
 from rvc.train.process.extract_model import extract_model
 
-VOCODERS = ("HiFi-GAN", "MRF HiFi-GAN", "RefineGAN")
+VOCODERS = ("HiFi-GAN", "RefineGAN")
 LR_SCHEDULES = ("exponential", "cosine")
 BUCKET_BOUNDARIES = (100, 200, 300, 400, 500, 600, 700, 800, 900)
 LATEST_CHECKPOINT_SUFFIX = 2333333

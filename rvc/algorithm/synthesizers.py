@@ -1,7 +1,6 @@
 import torch
 from typing import Optional
 from torch.nn.utils import parametrize
-from rvc.algorithm.generators.hifigan_mrf import HiFiGANMRFGenerator
 from rvc.algorithm.generators.hifigan_nsf import HiFiGANNSFGenerator
 from rvc.algorithm.generators.hifigan import HiFiGANGenerator
 from rvc.algorithm.generators.refinegan import RefineGANGenerator
@@ -82,20 +81,7 @@ class Synthesizer(torch.nn.Module):
             f0=use_f0,
         )
         if use_f0:
-            if vocoder == "MRF HiFi-GAN":
-                self.dec = HiFiGANMRFGenerator(
-                    in_channel=inter_channels,
-                    upsample_initial_channel=upsample_initial_channel,
-                    upsample_rates=upsample_rates,
-                    upsample_kernel_sizes=upsample_kernel_sizes,
-                    resblock_kernel_sizes=resblock_kernel_sizes,
-                    resblock_dilations=resblock_dilation_sizes,
-                    gin_channels=gin_channels,
-                    sample_rate=sr,
-                    harmonic_num=8,
-                    checkpointing=checkpointing,
-                )
-            elif vocoder == "RefineGAN":
+            if vocoder == "RefineGAN":
                 self.dec = RefineGANGenerator(
                     sample_rate=sr,
                     downsample_rates=upsample_rates[::-1],
@@ -117,10 +103,7 @@ class Synthesizer(torch.nn.Module):
                     checkpointing=checkpointing,
                 )
         else:
-            if vocoder == "MRF HiFi-GAN":
-                print("MRF HiFi-GAN does not support training without pitch guidance.")
-                self.dec = None
-            elif vocoder == "RefineGAN":
+            if vocoder == "RefineGAN":
                 print("RefineGAN does not support training without pitch guidance.")
                 self.dec = None
             else:

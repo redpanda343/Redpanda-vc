@@ -15,8 +15,6 @@ def _detect_vocoder(state_dict):
         for key in keys
     ):
         return "RefineGAN"
-    if any(key.startswith(("dec.upsamples.", "dec.mrfs.")) for key in keys):
-        return "MRF HiFi-GAN"
     return "HiFi-GAN"
 
 
