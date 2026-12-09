@@ -242,21 +242,22 @@ class DiscriminatorR(torch.nn.Module):
     def spectrogram(self, x):
         n_fft, hop_length, win_length = self.resolution
         pad = int((n_fft - hop_length) / 2)
-        x = F.pad(
-            x,
-            (pad, pad),
-            mode="reflect",
-        ).squeeze(1)
-        x = torch.stft(
-            x,
-            n_fft=n_fft,
-            hop_length=hop_length,
-            win_length=win_length,
-            window=torch.ones(win_length, device=x.device),
-            center=False,
-            return_complex=True,
-        )
+        with torch.autocast(x.device.type, enabled=False):
+            x = F.pad(
+                x.float(),
+                (pad, pad),
+                mode="reflect",
+            ).squeeze(1)
+            x = torch.stft(
+                x,
+                n_fft=n_fft,
+                hop_length=hop_length,
+                win_length=win_length,
+                window=torch.ones(win_length, device=x.device, dtype=torch.float32),
+                center=False,
+                return_complex=True,
+            )
 
-        mag = torch.norm(torch.view_as_real(x), p=2, dim=-1)  # [B, F, TT]
+            mag = torch.norm(torch.view_as_real(x), p=2, dim=-1)  # [B, F, TT]
 
         return mag

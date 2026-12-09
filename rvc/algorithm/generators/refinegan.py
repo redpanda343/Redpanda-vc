@@ -245,24 +245,28 @@ class SineGenerator(nn.Module):
         return sines
 
     def forward(self, f0):
-        with torch.no_grad():
-            f0_buf = torch.zeros(f0.shape[0], f0.shape[1], self.dim, device=f0.device)
-            # fundamental component
-            f0_buf[:, :, 0] = f0[:, :, 0]
-            for idx in np.arange(self.harmonic_num):
-                f0_buf[:, :, idx + 1] = f0_buf[:, :, 0] * (idx + 2)
+        with torch.autocast(f0.device.type, enabled=False):
+            with torch.no_grad():
+                f0 = f0.float()
+                f0_buf = torch.zeros(
+                    f0.shape[0], f0.shape[1], self.dim, device=f0.device
+                )
+                # fundamental component
+                f0_buf[:, :, 0] = f0[:, :, 0]
+                for idx in np.arange(self.harmonic_num):
+                    f0_buf[:, :, idx + 1] = f0_buf[:, :, 0] * (idx + 2)
 
-            sine_waves = self._f02sine(f0_buf) * self.sine_amp
+                sine_waves = self._f02sine(f0_buf) * self.sine_amp
 
-            uv = self._f02uv(f0)
+                uv = self._f02uv(f0)
 
-            noise_amp = uv * self.noise_std + (1 - uv) * self.sine_amp / 3
-            noise = noise_amp * torch.randn_like(sine_waves)
+                noise_amp = uv * self.noise_std + (1 - uv) * self.sine_amp / 3
+                noise = noise_amp * torch.randn_like(sine_waves)
 
-            sine_waves = sine_waves * uv + noise
+                sine_waves = sine_waves * uv + noise
 
-        # merge with grad
-        return self.merge(sine_waves)
+            # merge with grad
+            return self.merge(sine_waves.to(dtype=self.merge[0].weight.dtype))
 
 
 class RefineGANGenerator(nn.Module):
@@ -387,9 +391,12 @@ class RefineGANGenerator(nn.Module):
     def forward(self, mel: torch.Tensor, f0: torch.Tensor, g: torch.Tensor = None):
         f0_size = mel.shape[-1]
         # change f0 helper to full size
-        f0 = F.interpolate(f0.unsqueeze(1), size=f0_size * self.upp, mode="linear")
-        # get f0 turned into sines harmonics
-        har_source = self.m_source(f0.transpose(1, 2)).transpose(1, 2)
+        with torch.autocast(f0.device.type, enabled=False):
+            f0 = F.interpolate(
+                f0.float().unsqueeze(1), size=f0_size * self.upp, mode="linear"
+            )
+            # get f0 turned into sines harmonics
+            har_source = self.m_source(f0.transpose(1, 2)).transpose(1, 2)
         # prepare for fusion to mel
         x = self.pre_conv(har_source)
         # downsampled/upchanneled versions for each upscale
@@ -398,15 +405,16 @@ class RefineGANGenerator(nn.Module):
             x = F.leaky_relu(x, self.leaky_relu_slope, inplace=True)
             downs.append(x)
             # attempt to cancel spectral aliasing
-            x = torchaudio.functional.resample(
-                x.float().contiguous(),
-                orig_freq=int(f0_size * old_size),
-                new_freq=int(f0_size * new_size),
-                lowpass_filter_width=64,
-                rolloff=0.9475937167399596,
-                resampling_method="sinc_interp_kaiser",
-                beta=14.769656459379492,
-            ).to(x.dtype)
+            with torch.autocast(x.device.type, enabled=False):
+                x = torchaudio.functional.resample(
+                    x.float().contiguous(),
+                    orig_freq=int(f0_size * old_size),
+                    new_freq=int(f0_size * new_size),
+                    lowpass_filter_width=64,
+                    rolloff=0.9475937167399596,
+                    resampling_method="sinc_interp_kaiser",
+                    beta=14.769656459379492,
+                ).to(x.dtype)
             x = block(x)
 
         # expanding spectrogram from 192 to 256 channels
