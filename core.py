@@ -1273,7 +1273,7 @@ def batch_infer(**kwargs):
 @click.option(
     "--sample-rate",
     required=True,
-    type=click.Choice(["32000", "40000", "48000"]),
+    type=click.Choice(["22000", "24000", "32000", "40000", "48000"]),
     help="Target sampling rate.",
 )
 @click.option(
@@ -1430,7 +1430,7 @@ def preprocess(**kwargs):
 @click.option(
     "--sample-rate",
     required=True,
-    type=click.Choice(["32000", "40000", "48000"]),
+    type=click.Choice(["22000", "24000", "32000", "40000", "48000"]),
     help="Target sampling rate.",
 )
 @click.option(
@@ -1514,7 +1514,7 @@ def extract(**kwargs):
 @click.option(
     "--sample-rate",
     required=True,
-    type=click.Choice(["32000", "40000", "48000"]),
+    type=click.Choice(["22000", "24000", "32000", "40000", "48000"]),
     help="Training sampling rate.",
 )
 @click.option(

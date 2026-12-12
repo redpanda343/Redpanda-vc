@@ -46,6 +46,7 @@ class HiFiGANGenerator(torch.nn.Module):
         self.resblocks = torch.nn.ModuleList()
 
         for i, (u, k) in enumerate(zip(upsample_rates, upsample_kernel_sizes)):
+            padding = (k - u) // 2 if u % 2 == 0 else u // 2 + u % 2
             self.ups.append(
                 weight_norm(
                     torch.nn.ConvTranspose1d(
@@ -53,7 +54,8 @@ class HiFiGANGenerator(torch.nn.Module):
                         upsample_initial_channel // (2 ** (i + 1)),
                         k,
                         u,
-                        padding=(k - u) // 2,
+                        padding=padding,
+                        output_padding=u % 2,
                     )
                 )
             )
