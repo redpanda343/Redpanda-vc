@@ -21,6 +21,16 @@ class RVCRMVPE:
             x, thred=filter_radius, decoder=decoder, network=network, mel_network=mel_network
         )
 
+    def get_f0_batch(
+        self, audios, filter_radius=0.03, max_batch_size=32, max_batch_frames=12288
+    ):
+        return self.model.infer_from_audio_batch(
+            audios,
+            thred=filter_radius,
+            max_batch_size=max_batch_size,
+            max_batch_frames=max_batch_frames,
+        )
+
 
 class Swift:
     def __init__(

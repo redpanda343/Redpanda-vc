@@ -441,6 +441,7 @@ class RMVPE0Predictor:
         self.model = self.model.to(device)
         cents_mapping = 20 * np.arange(N_CLASS) + 1997.3794084376191
         self.cents_mapping = np.pad(cents_mapping, (4, 4))
+        self._decode_offsets = torch.arange(-4, 5, device=device, dtype=torch.long)
 
     def mel2hidden(self, mel, chunk_size=32000, network=None):
         """
@@ -511,6 +512,97 @@ class RMVPE0Predictor:
         center = decoder(hidden, thred) if decoder is not None else None
         f0 = self.decode(hidden, thred=thred, center=center)
         return f0
+
+    def _decode_hidden_batch(self, hidden, lengths, thred=0.03):
+        """
+        GPU-assisted local-average-cents decode matching `decode()` in float64,
+        copying only the 9-bin window around each frame's argmax to CPU instead
+        of all 360 salience bins.
+        """
+        hidden_f32 = hidden.float()
+        center = hidden_f32.argmax(dim=-1)
+        maxx = hidden_f32.max(dim=-1).values
+        salience_padded = F.pad(hidden_f32, (4, 4))
+        offsets = self._decode_offsets
+        if offsets.device != hidden_f32.device:
+            offsets = offsets.to(hidden_f32.device)
+            self._decode_offsets = offsets
+        idx = (center + 4).unsqueeze(-1) + offsets
+        local_salience = salience_padded.gather(-1, idx)
+
+        idx_np = idx.cpu().numpy()
+        local_np = local_salience.cpu().numpy()
+        maxx_np = maxx.cpu().numpy()
+
+        results = []
+        for b, n_frames in enumerate(lengths):
+            b_idx = idx_np[b, :n_frames]
+            b_local = local_np[b, :n_frames]
+            b_max = maxx_np[b, :n_frames]
+            product_sum = np.sum(b_local * self.cents_mapping[b_idx], axis=1)
+            weight_sum = np.sum(b_local, axis=1)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                cents_pred = product_sum / weight_sum
+            cents_pred[b_max <= thred] = 0
+            f0 = 10 * (2 ** (cents_pred / 1200))
+            f0[f0 == 10] = 0
+            results.append(f0)
+        return results
+
+    def infer_from_audio_batch(
+        self, audios, thred=0.03, max_batch_size=32, max_batch_frames=12288
+    ):
+        """
+        Batched FP32 pitch extraction mathematically equivalent to calling
+        `infer_from_audio` on each clip independently.
+
+        Each clip's mel-spectrogram is computed and reflect-padded to its own
+        32-frame multiple, then clips sharing the exact same padded frame length
+        are stacked and passed through the U-Net + BiGRU in one batch.
+        """
+        if not audios:
+            return []
+        if len(audios) == 1:
+            return [self.infer_from_audio(audios[0], thred=thred)]
+
+        # Group by exact waveform length so mel STFTs can also run batched without
+        # altering center=True reflect padding at the clip boundaries.
+        by_wav_len = {}
+        for index, audio in enumerate(audios):
+            arr = np.asarray(audio, dtype=np.float32)
+            by_wav_len.setdefault(arr.shape[0], []).append((index, arr))
+
+        by_pad_frames = {}
+        with torch.no_grad():
+            for wav_len, group in by_wav_len.items():
+                stacked = np.stack([arr for _, arr in group], axis=0)
+                wav_tensor = torch.from_numpy(stacked).to(
+                    device=self.device, dtype=torch.float32
+                )
+                with torch.autocast("cuda", enabled=False):
+                    mels = self.mel_extractor(wav_tensor)
+                n_frames = mels.shape[-1]
+                pad_right = 32 * ((n_frames - 1) // 32 + 1) - n_frames
+                if pad_right > 0:
+                    mels = F.pad(mels, (0, pad_right), mode="reflect")
+                pad_frames = mels.shape[-1]
+                bucket = by_pad_frames.setdefault(pad_frames, [])
+                for j, (orig_idx, _) in enumerate(group):
+                    bucket.append((orig_idx, n_frames, mels[j : j + 1]))
+
+            outputs = [None] * len(audios)
+            for pad_frames, bucket in by_pad_frames.items():
+                sub_limit = max(1, min(max_batch_size, max_batch_frames // max(1, pad_frames)))
+                for start in range(0, len(bucket), sub_limit):
+                    chunk = bucket[start : start + sub_limit]
+                    mel_batch = torch.cat([m for _, _, m in chunk], dim=0)
+                    hidden = self.mel2hidden(mel_batch)
+                    lengths = [n for _, n, _ in chunk]
+                    f0s = self._decode_hidden_batch(hidden, lengths, thred=thred)
+                    for (orig_idx, _, _), f0 in zip(chunk, f0s):
+                        outputs[orig_idx] = f0
+
+        return outputs
 
     def to_local_average_cents(self, salience, thred=0.05, center=None):
         """
