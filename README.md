@@ -33,15 +33,15 @@ Open **Training → Advanced Settings → Linux CUDA performance**. All settings
 
 | WebUI option | Training script flag | What it does |
 | --- | --- | --- |
-| Selective torch.compile | `--torch-compile decoder`, `discriminator`, or `both` | Compiles the selected fixed-segment modules in place. The encoders, flow, DDP wrappers and optimizers stay eager. Checkpoint keys stay the same. |
-| CUDA Graphs | `--cuda-graphs` | Requests PyTorch's [reduce-overhead mode](https://docs.pytorch.org/docs/2.14/generated/torch.compile.html) for the selected modules. Capture depends on graph eligibility and can increase VRAM usage. Use `TORCH_LOGS=perf_hints` to diagnose skipped captures. |
+| Selective torch.compile | `--torch-compile decoder`, `discriminator`, or `both` | Compiles the fixed-segment vocoder decoder and/or each sub-discriminator pair in place so DDP still overlaps backward all-reduces across sub-discriminators. The encoders, flow, DDP wrappers and optimizers stay eager. Checkpoint keys stay the same. |
+| CUDA Graphs | `--cuda-graphs` | Requests PyTorch's [reduce-overhead mode](https://docs.pytorch.org/docs/2.14/generated/torch.compile.html) for the selected modules (falls back to default compile on the decoder during gradient accumulation). Capture depends on graph eligibility and can increase VRAM usage. Use `TORCH_LOGS=perf_hints` to diagnose skipped captures. |
 | Pad to a multiple of frames | `--pad-to-frames 16` | Reduces the number of input shapes by padding features and spectrograms. Masks keep the original lengths. The batch duration limit takes precedence. |
 | cuDNN autotuning | `--cudnn-benchmark` | Tests convolution algorithms for each new shape. Try it with aligned padding if your clips vary in length. |
 | Allow TF32 | `--allow-tf32` | Allows lower-precision FP32 matrix multiplication and convolution on Ampere and newer GPUs. This can change training results. |
-| Tune DDP bucket size | `--ddp-autotune` | Times 16, 25 and 50 MiB buckets plus any distinct `--ddp-bucket-cap-mb` value. Each trial uses fresh workers, 10 warmup updates and 20 measured updates. The fastest setting applies to this run only. |
-| NCCL diagnostics | `--nccl-diagnostics` | Prints host topology and enables NCCL initialization and transport logs. Existing NCCL environment settings take precedence. Host GPU numbers can differ from CUDA device IDs in containers. |
+| Tune DDP bucket size | `--ddp-autotune` | Times 16, 25, 50 and 100 MiB buckets plus any distinct `--ddp-bucket-cap-mb` value. Each trial uses fresh workers, 10 warmup updates and 20 measured updates. The fastest setting applies to this run only. |
+| NCCL diagnostics | `--nccl-diagnostics` | Prints host topology, CUDA peer access, and enables NCCL initialization and transport logs. Existing NCCL environment settings take precedence. Host GPU numbers can differ from CUDA device IDs in containers. |
 
-Multi-GPU runs report CUDA peer access at startup. Peer access indicates hardware capability. Check the NCCL logs to see which transport the workers actually use. Tuning trials skip checkpoint loading and saving. After tuning, normal training resumes from the latest checkpoint unless cleanup was selected.
+Peer access indicates hardware capability. Check the NCCL logs under `--nccl-diagnostics` to see which transport the workers actually use. Tuning trials skip checkpoint loading and saving. After tuning, normal training resumes from the latest checkpoint unless cleanup was selected.
 
 To try the decoder and bucket tuner without writing checkpoints, run
 

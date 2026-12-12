@@ -40,6 +40,7 @@ class MultiPeriodDiscriminator(torch.nn.Module):
             resolutions = [[1024, 120, 600], [2048, 240, 1200], [512, 50, 240]]
 
         self.checkpointing = checkpointing
+        self._compiled_pairs = None
         self.discriminators = torch.nn.ModuleList(
             [DiscriminatorS(use_spectral_norm=use_spectral_norm)]
             + [DiscriminatorP(p, use_spectral_norm=use_spectral_norm) for p in periods]
@@ -49,19 +50,48 @@ class MultiPeriodDiscriminator(torch.nn.Module):
             ]
         )
 
+    def _run_sub_discriminator(self, d, y, y_hat):
+        if self.training and self.checkpointing:
+            y_d_r, fmap_r = checkpoint(d, y, use_reentrant=False)
+            y_d_g, fmap_g = checkpoint(d, y_hat, use_reentrant=False)
+        else:
+            y_d_r, fmap_r = d(y)
+            y_d_g, fmap_g = d(y_hat)
+        return y_d_r, y_d_g, fmap_r, fmap_g
+
+    def compile_submodules(self, mode: str = "default"):
+        # Compile each sub-discriminator's (real, fake) pair separately so
+        # real/fake outputs stay disjoint under CUDA Graphs while each ~33 MB
+        # discriminator still releases gradients to DDP during backward.
+        # Give each closure a distinct code object so the 7-9 sub-discriminators
+        # do not share TorchDynamo's default recompile_limit (8).
+        compiled = []
+        for index, d in enumerate(self.discriminators):
+            def pair(y, y_hat, disc=d):
+                return self._run_sub_discriminator(disc, y, y_hat)
+
+            name = f"_compiled_sub_disc_{index}"
+            pair.__name__ = name
+            pair.__code__ = pair.__code__.replace(co_name=name)
+            compiled.append(torch.compile(pair, mode=mode))
+        self._compiled_pairs = compiled
+
     def forward(self, y, y_hat):
         y_d_rs, y_d_gs, fmap_rs, fmap_gs = [], [], [], []
-        for d in self.discriminators:
-            if self.training and self.checkpointing:
-                y_d_r, fmap_r = checkpoint(d, y, use_reentrant=False)
-                y_d_g, fmap_g = checkpoint(d, y_hat, use_reentrant=False)
-            else:
-                y_d_r, fmap_r = d(y)
-                y_d_g, fmap_g = d(y_hat)
-            y_d_rs.append(y_d_r)
-            y_d_gs.append(y_d_g)
-            fmap_rs.append(fmap_r)
-            fmap_gs.append(fmap_g)
+        if self._compiled_pairs is not None:
+            for pair in self._compiled_pairs:
+                y_d_r, y_d_g, fmap_r, fmap_g = pair(y, y_hat)
+                y_d_rs.append(y_d_r)
+                y_d_gs.append(y_d_g)
+                fmap_rs.append(fmap_r)
+                fmap_gs.append(fmap_g)
+        else:
+            for d in self.discriminators:
+                y_d_r, y_d_g, fmap_r, fmap_g = self._run_sub_discriminator(d, y, y_hat)
+                y_d_rs.append(y_d_r)
+                y_d_gs.append(y_d_g)
+                fmap_rs.append(fmap_r)
+                fmap_gs.append(fmap_g)
 
         return y_d_rs, y_d_gs, fmap_rs, fmap_gs
 

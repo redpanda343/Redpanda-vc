@@ -722,7 +722,12 @@ def resolve_worker_precision(rank, world_size, args, device_type, device_ids):
     else:
         gathered = [local_info]
     names = [info[0] for info in gathered]
-    if rank == 0 and world_size > 1 and dist.get_backend() == "nccl":
+    if (
+        rank == 0
+        and world_size > 1
+        and dist.get_backend() == "nccl"
+        and getattr(args, "nccl_diagnostics", False)
+    ):
         report_nccl_peers(device_ids, names)
     capabilities = [info[1] for info in gathered]
     bf16_supported = all(info[2] for info in gathered)
@@ -798,6 +803,11 @@ class Trainer:
         self.cache_in_gpu = device.type == "cuda" and getattr(args, "cache_data_in_gpu", False)
         self.grad_accum_steps = max(1, int(getattr(args, "grad_accum_steps", 1)))
         self.cuda_graphs = getattr(args, "cuda_graphs", False)
+        self.decoder_cuda_graphs = (
+            self.cuda_graphs
+            and self.grad_accum_steps == 1
+            and getattr(args, "torch_compile", "off") in ("decoder", "both")
+        )
         self.workers = max(1, min(4, available_cpu_count() // world_size))
         self.defer_spec = False
         self.input_stream = None
@@ -1112,7 +1122,23 @@ class Trainer:
             version=args.disc_version,
         ).to(self.device)
         if args.torch_compile != "off":
-            compile_models(net_g, net_d, args.torch_compile, self.cuda_graphs)
+            if (
+                self.cuda_graphs
+                and self.grad_accum_steps > 1
+                and args.torch_compile in ("decoder", "both")
+                and self.rank == 0
+            ):
+                print(
+                    "Disabling CUDA Graphs on the decoder during gradient accumulation "
+                    "to avoid duplicate replay graphs and RNG divergence; using default torch.compile."
+                )
+            compile_models(
+                net_g,
+                net_d,
+                args.torch_compile,
+                self.cuda_graphs,
+                decoder_cuda_graphs=self.decoder_cuda_graphs,
+            )
 
         if bf16_adamw and args.train_dtype == torch.bfloat16:
             from rvc.train.anyprecision_optimizer import AnyPrecisionAdamW
@@ -1469,9 +1495,10 @@ class Trainer:
             return frame_count.div_(self.world_size).to(self.device)
         return frame_count.div_(self.world_size)
 
-    def generator_forward(self, batch, generator, audio_only=False):
+    def generator_forward(self, batch, generator, audio_only=False, spec_prepared=False):
         phone, phone_lengths, pitch, pitchf, spec, spec_lengths, wave, _, sid = batch
-        spec = self.prepare_spec(spec, spec_lengths)
+        if not spec_prepared:
+            spec = self.prepare_spec(spec, spec_lengths)
         if self.cuda_graphs:
             # All compiled calls for one crop share a lifetime through backward.
             torch.compiler.cudagraph_mark_step_begin()
@@ -1481,7 +1508,7 @@ class Trainer:
                 y_hat, ids_slice = generator.discriminator_audio(*inputs)
             else:
                 y_hat, ids_slice, _, z_mask, latent = generator(*inputs)
-            if self.cuda_graphs and self.args.torch_compile in ("decoder", "both"):
+            if self.decoder_cuda_graphs:
                 # Keep the waveform alive through both discriminator calls.
                 y_hat = y_hat.clone()
             if randomized:
@@ -1553,6 +1580,13 @@ class Trainer:
         frame_state = self.start_frame_count_sync(lengths, frame_count_cpu)
         clips = sum(b[0].size(0) for b in batches)
         weights = [b[0].size(0) / clips for b in batches]
+        spec_prepared = False
+        if accumulating and self.defer_spec:
+            # Compute deferred GPU STFT once per micro-batch instead of repeating it during replay.
+            batches = [
+                (*b[:4], self.prepare_spec(b[4], b[5]), *b[5:]) for b in batches
+            ]
+            spec_prepared = True
 
         # A single batch can reuse its generator graph. For accumulation, replay
         # the same crops, dropout and vocoder noise after updating D. Fork only
@@ -1575,7 +1609,10 @@ class Trainer:
                     if accumulating:
                         with torch.no_grad():
                             wave, y_hat = self.generator_forward(
-                                batch, self.generator(), audio_only=True
+                                batch,
+                                self.generator(),
+                                audio_only=True,
+                                spec_prepared=spec_prepared,
                             )
                     else:
                         wave, y_hat = single_output[:2]
@@ -1602,7 +1639,11 @@ class Trainer:
             for i, batch in enumerate(batches):
                 with self._sync_context(self.net_g, i == len(batches) - 1):
                     generated = (
-                        self.generator_forward(batch, self.net_g) if accumulating else single_output
+                        self.generator_forward(
+                            batch, self.net_g, spec_prepared=spec_prepared
+                        )
+                        if accumulating
+                        else single_output
                     )
                     total, adv, fm, mel, kl = self.generator_objective(
                         generated, frame_count, weights[i]

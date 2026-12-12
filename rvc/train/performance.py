@@ -53,14 +53,21 @@ def configure_cuda(args):
         torch.backends.cudnn.allow_tf32 = args.allow_tf32
 
 
-def compile_models(generator, discriminator, target, cuda_graphs):
-    # Module.compile operates in place. Wrapping submodules in OptimizedModule
-    # would change pretrained, EMA, and exported state_dict keys.
-    mode = "reduce-overhead" if cuda_graphs else "default"
+def compile_models(
+    generator, discriminator, target, cuda_graphs, decoder_cuda_graphs=None
+):
+    # Compile in place (or per sub-discriminator pair) so pretrained, EMA, and
+    # exported state_dict keys stay unchanged and DDP still overlaps backward
+    # all-reduces across sub-discriminators.
+    dec_graphs = cuda_graphs if decoder_cuda_graphs is None else decoder_cuda_graphs
     if target in ("decoder", "both"):
-        generator.dec.compile(mode=mode)
+        generator.dec.compile(mode="reduce-overhead" if dec_graphs else "default")
     if target in ("discriminator", "both"):
-        discriminator.compile(mode=mode)
+        disc_mode = "reduce-overhead" if cuda_graphs else "default"
+        if hasattr(discriminator, "compile_submodules"):
+            discriminator.compile_submodules(mode=disc_mode)
+        else:
+            discriminator.compile(mode=disc_mode)
 
 
 def enable_nccl_diagnostics():
@@ -97,10 +104,11 @@ def report_nccl_peers(device_ids, names):
 def tune_bucket_size(args, launch):
     """Measure identical fresh workloads, without touching training state or checkpoints."""
     scores = {}
-    for size in dict.fromkeys((args.ddp_bucket_cap_mb, 25, 16, 50)):
+    for size in dict.fromkeys((args.ddp_bucket_cap_mb, 25, 50, 100, 16)):
         trial = copy.copy(args)
         trial.ddp_bucket_cap_mb = size
         trial.ddp_autotune = False
+        trial.nccl_diagnostics = False
         trial.benchmark = True
         trial.cleanup = False
         trial.total_steps = TUNING_STEPS
