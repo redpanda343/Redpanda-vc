@@ -68,6 +68,7 @@ class Synthesizer(torch.nn.Module):
         self.segment_size = segment_size
         self.use_f0 = use_f0
         self.randomized = randomized
+        self.text_dropout = p_dropout
 
         self.enc_p = TextEncoder(
             inter_channels,
@@ -146,6 +147,23 @@ class Synthesizer(torch.nn.Module):
         self.remove_weight_norm()
         return self
 
+    def _decode_segment(self, z, lengths, pitchf, g):
+        z_slice, ids = rand_slice_segments(z, lengths, self.segment_size)
+        if self.use_f0:
+            pitchf = slice_segments(pitchf, ids, self.segment_size, 2)
+            return self.dec(z_slice, pitchf, g=g), ids
+        return self.dec(z_slice, g=g), ids
+
+    @torch.no_grad()
+    def discriminator_audio(self, phone, phone_lengths, pitch, pitchf, spec, lengths, sid):
+        """Generate the same training crop without the KL-only flow and prior."""
+        g = self.emb_g(sid).unsqueeze(-1)
+        # Match the ordinary forward's RNG position before posterior sampling.
+        if self.training and self.text_dropout:
+            self.enc_p(phone, pitch, phone_lengths)
+        z, _, _, _ = self.enc_q(spec, lengths, g=g)
+        return self._decode_segment(z, lengths, pitchf, g)
+
     def forward(
         self,
         phone: torch.Tensor,
@@ -164,14 +182,7 @@ class Synthesizer(torch.nn.Module):
             z_p = self.flow(z, y_mask, g=g)
             # regular old training method using random slices
             if self.randomized:
-                z_slice, ids_slice = rand_slice_segments(
-                    z, y_lengths, self.segment_size
-                )
-                if self.use_f0:
-                    pitchf = slice_segments(pitchf, ids_slice, self.segment_size, 2)
-                    o = self.dec(z_slice, pitchf, g=g)
-                else:
-                    o = self.dec(z_slice, g=g)
+                o, ids_slice = self._decode_segment(z, y_lengths, pitchf, g)
                 return o, ids_slice, x_mask, y_mask, (z, z_p, m_p, logs_p, m_q, logs_q)
             # future use for finetuning using the entire dataset each pass
             else:

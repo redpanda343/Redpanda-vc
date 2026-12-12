@@ -184,11 +184,16 @@ class TextAudioCollateMultiNSFsid:
         return_ids (bool, optional): Whether to return sample IDs. Defaults to False.
     """
 
-    def __init__(self, return_ids=False, defer_spec=False, filter_length=0, hop_length=0):
+    def __init__(
+        self, return_ids=False, defer_spec=False, filter_length=0, hop_length=0,
+        pad_to_frames=0, max_frames=None,
+    ):
         self.return_ids = return_ids
         self.defer_spec = defer_spec
         self.filter_length = filter_length
         self.hop_length = hop_length
+        self.pad_to_frames = pad_to_frames
+        self.max_frames = max_frames
 
     def __call__(self, batch):
         """
@@ -213,6 +218,18 @@ class TextAudioCollateMultiNSFsid:
 
         max_spec_len = max(x[0].size(1) for x in rows)
         max_wave_len = max(x[1].size(1) for x in rows)
+        max_phone_len = max(x[2].size(0) for x in rows)
+        if self.pad_to_frames:
+            # Only extend the padded dimensions. The masks and slice bounds use
+            # the original lengths, including for the deferred waveform STFT.
+            longest = max(frame_counts)
+            multiple = self.pad_to_frames
+            padded = ((longest + multiple - 1) // multiple) * multiple
+            if self.max_frames:
+                padded = min(padded, self.max_frames // len(rows))
+            extra = max(0, padded - longest)
+            max_phone_len += extra
+            max_spec_len += extra * (self.hop_length if self.defer_spec else 1)
         spec_lengths = torch.LongTensor([frame_counts[i] for i in order])
         wave_lengths = torch.LongTensor([x[1].size(1) for x in rows])
         spec_padded = torch.zeros(
@@ -220,7 +237,6 @@ class TextAudioCollateMultiNSFsid:
         )
         wave_padded = torch.zeros(len(rows), 1, max_wave_len, device=device)
 
-        max_phone_len = max([x[2].size(0) for x in rows])
         phone_lengths = torch.LongTensor([x[2].size(0) for x in rows])
         phone_padded = torch.zeros(
             len(rows), max_phone_len, rows[0][2].shape[1], device=device

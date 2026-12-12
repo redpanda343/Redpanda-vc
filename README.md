@@ -25,7 +25,29 @@ Each run starts fresh, warms up for 10 steps, then times 100 updates including d
 
 **Gradient Accumulation Steps** (`--grad-accum-steps`) sets how many micro-batches contribute to one optimizer update. With accumulation enabled, the trainer buffers the inputs, updates the discriminator, then reruns the generator with the same random crops and noise. This keeps one micro-batch's activations in memory at a time. It saves intermediate DDP gradient synchronizations at the cost of an extra generator forward pass. Compare clips/s with accumulation set to 1 and 2 on your hardware.
 
-Linux CUDA training uses NCCL with 50 MB gradient buckets (`--ddp-bucket-cap-mb`) and defers spectrogram STFTs onto the GPU to avoid CPU DataLoader bottlenecks. Mixed-precision runs (FP16 or BF16) automatically halve gradient traffic using BF16 communication on Ampere+ GPUs (or pre-divided FP16 communication on older CUDA GPUs such as 2× T4). Pass `--ddp-reduce-dtype fp32` (or choose `fp32` under **DDP Gradient Precision**) for full-precision reductions. If two-GPU throughput still lags on Linux, inspect PCIe topology and NCCL transport with `nvidia-smi topo -m` and `NCCL_DEBUG=INFO`. Windows uses Gloo with CPU copies, which limits multi-GPU scaling.
+Linux CUDA training uses NCCL with 50 MiB gradient buckets by default. Mixed-precision runs use BF16 communication on supported Ampere or newer GPUs, or pre-divided FP16 on older GPUs during FP16 training. Both halve the gradient payload compared with FP32 and can change rounding. Choose `fp32` under **DDP Gradient Precision** or pass `--ddp-reduce-dtype fp32` for full-precision reductions. Windows uses Gloo with CPU copies.
+
+### Linux CUDA performance
+
+Open **Training → Advanced Settings → Linux CUDA performance**. All settings below are opt-in. Compare clips/s on the same host with the same batch sizes. The first few steps can take longer when compiling or tuning.
+
+| WebUI option | Training script flag | What it does |
+| --- | --- | --- |
+| Selective torch.compile | `--torch-compile decoder`, `discriminator`, or `both` | Compiles the selected fixed-segment modules in place. The encoders, flow, DDP wrappers and optimizers stay eager. Checkpoint keys stay the same. |
+| CUDA Graphs | `--cuda-graphs` | Requests PyTorch's [reduce-overhead mode](https://docs.pytorch.org/docs/2.14/generated/torch.compile.html) for the selected modules. Capture depends on graph eligibility and can increase VRAM usage. Use `TORCH_LOGS=perf_hints` to diagnose skipped captures. |
+| Pad to a multiple of frames | `--pad-to-frames 16` | Reduces the number of input shapes by padding features and spectrograms. Masks keep the original lengths. The batch duration limit takes precedence. |
+| cuDNN autotuning | `--cudnn-benchmark` | Tests convolution algorithms for each new shape. Try it with aligned padding if your clips vary in length. |
+| Allow TF32 | `--allow-tf32` | Allows lower-precision FP32 matrix multiplication and convolution on Ampere and newer GPUs. This can change training results. |
+| Tune DDP bucket size | `--ddp-autotune` | Times 16, 25 and 50 MiB buckets plus any distinct `--ddp-bucket-cap-mb` value. Each trial uses fresh workers, 10 warmup updates and 20 measured updates. The fastest setting applies to this run only. |
+| NCCL diagnostics | `--nccl-diagnostics` | Prints host topology and enables NCCL initialization and transport logs. Existing NCCL environment settings take precedence. Host GPU numbers can differ from CUDA device IDs in containers. |
+
+Multi-GPU runs report CUDA peer access at startup. Peer access indicates hardware capability. Check the NCCL logs to see which transport the workers actually use. Tuning trials skip checkpoint loading and saving. After tuning, normal training resumes from the latest checkpoint unless cleanup was selected.
+
+To try the decoder and bucket tuner without writing checkpoints, run
+
+```bash
+python rvc/train/train.py --benchmark --model-name my_voice --sample-rate 40000 --total-steps 100 --gpus 0-1 --batch-size 4 --torch-compile decoder --ddp-autotune
+```
 
 ## Credits
 

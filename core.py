@@ -658,6 +658,13 @@ def _build_train_command(
     ddp_reduce_dtype: str = "auto",
     ddp_bucket_cap_mb: int = 50,
     grad_accum_steps: int = 1,
+    torch_compile: str = "off",
+    cuda_graphs: bool = False,
+    allow_tf32: bool = False,
+    cudnn_benchmark: bool = False,
+    pad_to_frames: int = 0,
+    ddp_autotune: bool = False,
+    nccl_diagnostics: bool = False,
 ):
     if version not in {"v1", "v2"}:
         raise ValueError(f"Unsupported RVC version: {version}")
@@ -723,6 +730,10 @@ def _build_train_command(
         str(int(ddp_bucket_cap_mb)),
         "--grad-accum-steps",
         str(int(grad_accum_steps)),
+        "--torch-compile",
+        torch_compile,
+        "--pad-to-frames",
+        str(int(pad_to_frames)),
     ]
     if pg:
         command += ["--pretrained-g", pg]
@@ -736,6 +747,11 @@ def _build_train_command(
         ("--cleanup", cleanup),
         ("--reset-optimizer", reset_optimizer),
         ("--checkpointing", checkpointing),
+        ("--cuda-graphs", cuda_graphs),
+        ("--allow-tf32", allow_tf32),
+        ("--cudnn-benchmark", cudnn_benchmark),
+        ("--ddp-autotune", ddp_autotune),
+        ("--nccl-diagnostics", nccl_diagnostics),
     ):
         if enabled:
             command.append(flag)
@@ -773,6 +789,13 @@ def run_train_script(
     ddp_reduce_dtype: str = "auto",
     ddp_bucket_cap_mb: int = 50,
     grad_accum_steps: int = 1,
+    torch_compile: str = "off",
+    cuda_graphs: bool = False,
+    allow_tf32: bool = False,
+    cudnn_benchmark: bool = False,
+    pad_to_frames: int = 0,
+    ddp_autotune: bool = False,
+    nccl_diagnostics: bool = False,
 ):
     command = _build_train_command(
         model_name,
@@ -803,6 +826,13 @@ def run_train_script(
         ddp_reduce_dtype,
         ddp_bucket_cap_mb,
         grad_accum_steps,
+        torch_compile=torch_compile,
+        cuda_graphs=cuda_graphs,
+        allow_tf32=allow_tf32,
+        cudnn_benchmark=cudnn_benchmark,
+        pad_to_frames=pad_to_frames,
+        ddp_autotune=ddp_autotune,
+        nccl_diagnostics=nccl_diagnostics,
     )
     result = subprocess.run(command)
     if result.returncode != 0:
@@ -860,6 +890,13 @@ def start_train_script(
     ddp_reduce_dtype: str = "auto",
     ddp_bucket_cap_mb: int = 50,
     grad_accum_steps: int = 1,
+    torch_compile: str = "off",
+    cuda_graphs: bool = False,
+    allow_tf32: bool = False,
+    cudnn_benchmark: bool = False,
+    pad_to_frames: int = 0,
+    ddp_autotune: bool = False,
+    nccl_diagnostics: bool = False,
 ):
     command = _build_train_command(
         model_name,
@@ -890,6 +927,13 @@ def start_train_script(
         ddp_reduce_dtype,
         ddp_bucket_cap_mb,
         grad_accum_steps,
+        torch_compile=torch_compile,
+        cuda_graphs=cuda_graphs,
+        allow_tf32=allow_tf32,
+        cudnn_benchmark=cudnn_benchmark,
+        pad_to_frames=pad_to_frames,
+        ddp_autotune=ddp_autotune,
+        nccl_diagnostics=nccl_diagnostics,
     )
 
     on_success = None
@@ -1578,6 +1622,16 @@ def extract(**kwargs):
     default=1,
     help="Micro-batches to accumulate per optimizer step.",
 )
+@click.option(
+    "--torch-compile", type=click.Choice(["off", "decoder", "discriminator", "both"]),
+    default="off", help="Select training modules to compile on Linux CUDA.",
+)
+@click.option("--cuda-graphs", is_flag=True, help="Request CUDA graphs for compiled modules.")
+@click.option("--allow-tf32", is_flag=True, help="Allow TF32 matrix operations and convolutions.")
+@click.option("--cudnn-benchmark", is_flag=True, help="Tune convolution algorithms per shape.")
+@click.option("--pad-to-frames", type=click.IntRange(0, 900), default=0, help="Frame padding multiple.")
+@click.option("--ddp-autotune", is_flag=True, help="Benchmark DDP bucket sizes before training.")
+@click.option("--nccl-diagnostics", is_flag=True, help="Show GPU topology and NCCL transport logs.")
 def train(**kwargs):
     """Train an RVC model."""
     result = run_train_script(
@@ -1609,6 +1663,13 @@ def train(**kwargs):
         ddp_reduce_dtype=kwargs["ddp_reduce_dtype"],
         ddp_bucket_cap_mb=kwargs["ddp_bucket_cap_mb"],
         grad_accum_steps=kwargs["grad_accum_steps"],
+        torch_compile=kwargs["torch_compile"],
+        cuda_graphs=kwargs["cuda_graphs"],
+        allow_tf32=kwargs["allow_tf32"],
+        cudnn_benchmark=kwargs["cudnn_benchmark"],
+        pad_to_frames=kwargs["pad_to_frames"],
+        ddp_autotune=kwargs["ddp_autotune"],
+        nccl_diagnostics=kwargs["nccl_diagnostics"],
     )
     click.echo(result)
 

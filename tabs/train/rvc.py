@@ -837,6 +837,60 @@ def rvc_train_tab():
                     value="auto",
                     interactive=True,
                 )
+            with gr.Accordion(
+                i18n("Linux CUDA performance"), open=False, visible=sys.platform.startswith("linux")
+            ):
+                torch_compile = gr.Radio(
+                    label=i18n("Selective torch.compile"),
+                    choices=[
+                        (i18n("Off"), "off"),
+                        (i18n("Vocoder decoder"), "decoder"),
+                        (i18n("Discriminator"), "discriminator"),
+                        (i18n("Both"), "both"),
+                    ],
+                    value="off",
+                    info=i18n("Compiles fixed-length audio operations. The first steps can take several minutes."),
+                )
+                cuda_graphs = gr.Checkbox(
+                    label=i18n("CUDA Graphs"),
+                    value=False,
+                    interactive=False,
+                    info=i18n("Requests lower launch overhead for compiled modules. Can increase VRAM usage."),
+                )
+                torch_compile.change(
+                    fn=lambda target: gr.Checkbox(interactive=target != "off", value=False),
+                    inputs=torch_compile,
+                    outputs=cuda_graphs,
+                    queue=False,
+                )
+                with gr.Row():
+                    pad_to_frames = gr.Dropdown(
+                        label=i18n("Pad to a multiple of frames"),
+                        choices=[0, 8, 16, 32, 64],
+                        value=0,
+                        info=i18n("Use fewer input shapes at the cost of extra padding. 0 disables padding alignment."),
+                    )
+                    cudnn_benchmark = gr.Checkbox(
+                        label=i18n("cuDNN autotuning"),
+                        value=False,
+                        info=i18n("Tests convolution algorithms for each new shape. Works best with repeated shapes."),
+                    )
+                    allow_tf32 = gr.Checkbox(
+                        label=i18n("Allow TF32"),
+                        value=False,
+                        info=i18n("Uses reduced precision for eligible FP32 operations on Ampere and newer GPUs."),
+                    )
+                with gr.Row():
+                    ddp_autotune = gr.Checkbox(
+                        label=i18n("Tune DDP bucket size"),
+                        value=False,
+                        info=i18n("Runs short multi-GPU trials before training and uses the fastest bucket size."),
+                    )
+                    nccl_diagnostics = gr.Checkbox(
+                        label=i18n("NCCL diagnostics"),
+                        value=False,
+                        info=i18n("Prints GPU topology and communication details to the training console."),
+                    )
             with gr.Row():
                 custom_pretrained = gr.Checkbox(
                     label=i18n("Custom Pretrained"),
@@ -898,6 +952,13 @@ def rvc_train_tab():
                 reset,
                 grad_accum,
                 reduce_dtype,
+                compile_target,
+                use_graphs,
+                tf32,
+                tune_cudnn,
+                padding,
+                tune_ddp,
+                diagnostics,
             ) = args
             message = start_train_script(
                 *arguments,
@@ -910,6 +971,13 @@ def rvc_train_tab():
                 reset_optimizer=reset,
                 ddp_reduce_dtype=reduce_dtype,
                 grad_accum_steps=grad_accum,
+                torch_compile=compile_target,
+                cuda_graphs=use_graphs and compile_target != "off",
+                allow_tf32=tf32,
+                cudnn_benchmark=tune_cudnn,
+                pad_to_frames=padding,
+                ddp_autotune=tune_ddp,
+                nccl_diagnostics=diagnostics,
             )
             gr.Info(message)
             return training_ui_state(args[0])
@@ -1243,6 +1311,13 @@ def rvc_train_tab():
                     reset_optimizer,
                     grad_accum_steps,
                     ddp_reduce_dtype,
+                    torch_compile,
+                    cuda_graphs,
+                    allow_tf32,
+                    cudnn_benchmark,
+                    pad_to_frames,
+                    ddp_autotune,
+                    nccl_diagnostics,
                 ],
                 outputs=training_outputs,
             ).then(**wake_training_timer)

@@ -25,6 +25,14 @@ now_dir = os.getcwd()
 sys.path.append(os.path.join(now_dir))
 
 from rvc.train.losses import discriminator_loss, feature_loss, generator_loss, kl_loss
+from rvc.train.performance import (
+    add_performance_arguments,
+    compile_models,
+    configure_cuda,
+    enable_nccl_diagnostics,
+    report_nccl_peers,
+    tune_bucket_size,
+)
 from rvc.train.mel_processing import (
     MultiScaleMelSpectrogramLoss,
     mel_spectrogram_torch,
@@ -58,12 +66,6 @@ d_step_per_g_step = 1
 bf16_adamw = False
 
 torch.backends.cudnn.deterministic = False
-torch.backends.cudnn.benchmark = os.name == "nt"
-try:
-    torch.backends.cuda.matmul.fp32_precision = "ieee"
-    torch.backends.cudnn.fp32_precision = "ieee"
-except Exception as e:
-    print(f'Torch tf32: {e}')
 
 logging.getLogger("torch").setLevel(logging.ERROR)
 
@@ -318,8 +320,13 @@ def parse_arguments(argv=None):
         default=0.999,
         help="Export inference models from an EMA of the generator weights with this decay (0 disables it).",
     )
+    add_performance_arguments(parser)
     args = parser.parse_args(argv)
 
+    if args.cuda_graphs and args.torch_compile == "off":
+        parser.error("--cuda-graphs requires --torch-compile decoder, discriminator or both.")
+    if not 0 <= args.pad_to_frames <= 900:
+        parser.error("--pad-to-frames must be between 0 and 900.")
     if args.benchmark and args.cleanup:
         parser.error("--benchmark cannot be combined with --cleanup.")
     try:
@@ -644,6 +651,16 @@ def main():
         device_type = "cpu"
         device_ids = [0]
 
+    linux_cuda = sys.platform.startswith("linux") and device_type == "cuda"
+    if args.torch_compile != "off" and not linux_cuda:
+        raise ValueError("Selective torch.compile requires Linux CUDA training.")
+    world_size = len(device_ids)
+    if args.ddp_autotune or args.nccl_diagnostics:
+        if not (linux_cuda and world_size > 1 and dist.is_nccl_available()):
+            raise ValueError("DDP autotuning and NCCL diagnostics require multiple Linux CUDA GPUs with NCCL.")
+    if args.nccl_diagnostics:
+        enable_nccl_diagnostics()
+
     if args.default_pretrained and (
         args.benchmark or args.cleanup or not any(latest_checkpoint_pair(args.experiment_dir))
     ):
@@ -653,24 +670,38 @@ def main():
             args.vocoder, args.sample_rate, args.version
         )
 
-    if args.cleanup:
-        remove_previous_attempt(args.experiment_dir)
-
-    world_size = len(device_ids)
     if world_size > 1:
         os.environ["MASTER_ADDR"] = "127.0.0.1"
-        os.environ["MASTER_PORT"] = str(randint(20000, 55555))
         # Avoid multi-process OpenMP/BLAS thread oversubscription under mp.spawn.
         for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
             os.environ.setdefault(var, "1")
-        mp.spawn(
-            run,
-            args=(world_size, args, config, device_type, device_ids),
-            nprocs=world_size,
-            join=True,
+    if args.ddp_autotune:
+        args.ddp_bucket_cap_mb = tune_bucket_size(
+            args, lambda trial: launch_workers(trial, config, device_type, device_ids)
         )
-    else:
+    if args.cleanup:
+        remove_previous_attempt(args.experiment_dir)
+    launch_workers(args, config, device_type, device_ids)
+
+
+def launch_workers(args, config, device_type, device_ids):
+    world_size = len(device_ids)
+    if world_size == 1:
         run(0, 1, args, config, device_type, device_ids)
+        return
+    os.environ["MASTER_PORT"] = str(randint(20000, 55555))
+    # Only rank zero writes the score, and the parent reads it after join.
+    score = mp.get_context("spawn").RawValue("d", 0) if args.benchmark else None
+    mp.spawn(
+        run,
+        args=(world_size, args, config, device_type, device_ids, score),
+        nprocs=world_size,
+        join=True,
+    )
+    if score is not None:
+        if score.value <= 0:
+            raise RuntimeError("DDP benchmark returned no throughput measurement.")
+        return score.value
 
 
 def resolve_worker_precision(rank, world_size, args, device_type, device_ids):
@@ -691,6 +722,8 @@ def resolve_worker_precision(rank, world_size, args, device_type, device_ids):
     else:
         gathered = [local_info]
     names = [info[0] for info in gathered]
+    if rank == 0 and world_size > 1 and dist.get_backend() == "nccl":
+        report_nccl_peers(device_ids, names)
     capabilities = [info[1] for info in gathered]
     bf16_supported = all(info[2] for info in gathered)
     args.train_dtype, args.export_dtype, unreliable = resolve_train_dtype(
@@ -706,7 +739,7 @@ def resolve_worker_precision(rank, world_size, args, device_type, device_ids):
     args.reduce_dtype = ddp_reduce_dtype(args, device_ids, capabilities=capabilities)
 
 
-def run(rank, world_size, args, config, device_type, device_ids):
+def run(rank, world_size, args, config, device_type, device_ids, score=None):
     faulthandler.enable()
     if world_size > 1:
         threads = 1 if device_type == "cuda" else max(1, available_cpu_count() // world_size)
@@ -715,6 +748,7 @@ def run(rank, world_size, args, config, device_type, device_ids):
     if device_type == "cuda":
         torch.cuda.set_device(device_id)
         device = torch.device("cuda", device_id)
+        configure_cuda(args)
         # Probe ZLUDA only on the assigned GPU, never in DataLoader workers.
         import shared.zluda
     else:
@@ -738,7 +772,9 @@ def run(rank, world_size, args, config, device_type, device_ids):
     try:
         resolve_worker_precision(rank, world_size, args, device_type, device_ids)
         torch.manual_seed(config.train.seed + rank)
-        Trainer(rank, world_size, args, config, device).fit()
+        rate = Trainer(rank, world_size, args, config, device).fit()
+        if rank == 0 and score is not None:
+            score.value = rate
     finally:
         if world_size > 1:
             dist.destroy_process_group()
@@ -761,6 +797,7 @@ class Trainer:
         )
         self.cache_in_gpu = device.type == "cuda" and getattr(args, "cache_data_in_gpu", False)
         self.grad_accum_steps = max(1, int(getattr(args, "grad_accum_steps", 1)))
+        self.cuda_graphs = getattr(args, "cuda_graphs", False)
         self.workers = max(1, min(4, available_cpu_count() // world_size))
         self.defer_spec = False
         self.input_stream = None
@@ -797,8 +834,7 @@ class Trainer:
             self.build_ema(last_g, extra.get("ema"))
 
         if self.args.benchmark:
-            self.benchmark()
-            return
+            return self.benchmark()
 
         if self.rank == 0:
             from torch.utils.tensorboard import SummaryWriter
@@ -862,9 +898,10 @@ class Trainer:
         start = None
         while True:
             self.sampler.set_epoch(epoch)
-            for batch, frame_count_cpu in self.batches():
+            for index, (batch, frame_count_cpu) in enumerate(self.batches()):
                 if micro == 0:
                     self.set_learning_rate(epoch)
+                    micro_target = min(self.grad_accum_steps, len(self.sampler) - index)
                 if self.grad_accum_steps == 1:
                     self.train_step(batch, frame_count_cpu=frame_count_cpu)
                     stepped = True
@@ -872,7 +909,7 @@ class Trainer:
                     stepped = self.train_micro_step(
                         batch,
                         micro,
-                        self.grad_accum_steps,
+                        micro_target,
                         frame_count_cpu=frame_count_cpu,
                     )
                     micro = 0 if stepped else micro + 1
@@ -887,7 +924,7 @@ class Trainer:
                             f"Benchmark | {clips} clips in {elapsed:.2f} s | "
                             f"{clips / elapsed:.2f} clips/s | {steps / elapsed:.2f} steps/s"
                         )
-                    return
+                    return clips / elapsed
             epoch += 1
 
     def summary(self, epoch, start_batch, last_g):
@@ -925,6 +962,16 @@ class Trainer:
             parts.append(f"{args.total_steps} total steps (~{epochs} epochs)")
             parts.append(f"saving every {args.save_every_steps} steps")
         options = []
+        if args.torch_compile != "off":
+            options.append(f"torch.compile {args.torch_compile}")
+        if self.cuda_graphs:
+            options.append("CUDA Graphs requested")
+        if self.device.type == "cuda" and args.allow_tf32:
+            options.append("TF32 allowed")
+        if self.device.type == "cuda" and args.cudnn_benchmark:
+            options.append("cuDNN autotuning")
+        if args.pad_to_frames:
+            options.append(f"padding to multiples of {args.pad_to_frames} frames")
         if args.max_batch_seconds:
             sizes = self.sampler.bucket_batch_sizes
             options.append(
@@ -997,6 +1044,8 @@ class Trainer:
             defer_spec=self.defer_spec,
             filter_length=data.filter_length,
             hop_length=data.hop_length,
+            pad_to_frames=self.args.pad_to_frames,
+            max_frames=max_frames or None,
         )
         self.sampler = DistributedBucketSampler(
             self.dataset,
@@ -1062,6 +1111,8 @@ class Trainer:
             checkpointing=args.checkpointing,
             version=args.disc_version,
         ).to(self.device)
+        if args.torch_compile != "off":
+            compile_models(net_g, net_d, args.torch_compile, self.cuda_graphs)
 
         if bf16_adamw and args.train_dtype == torch.bfloat16:
             from rvc.train.anyprecision_optimizer import AnyPrecisionAdamW
@@ -1418,13 +1469,21 @@ class Trainer:
             return frame_count.div_(self.world_size).to(self.device)
         return frame_count.div_(self.world_size)
 
-    def generator_forward(self, batch, generator):
+    def generator_forward(self, batch, generator, audio_only=False):
         phone, phone_lengths, pitch, pitchf, spec, spec_lengths, wave, _, sid = batch
         spec = self.prepare_spec(spec, spec_lengths)
+        if self.cuda_graphs:
+            # All compiled calls for one crop share a lifetime through backward.
+            torch.compiler.cudagraph_mark_step_begin()
         with self.autocast():
-            y_hat, ids_slice, _, z_mask, latent = generator(
-                phone, phone_lengths, pitch, pitchf, spec, spec_lengths, sid
-            )
+            inputs = (phone, phone_lengths, pitch, pitchf, spec, spec_lengths, sid)
+            if audio_only and randomized and hasattr(generator, "discriminator_audio"):
+                y_hat, ids_slice = generator.discriminator_audio(*inputs)
+            else:
+                y_hat, ids_slice, _, z_mask, latent = generator(*inputs)
+            if self.cuda_graphs and self.args.torch_compile in ("decoder", "both"):
+                # Keep the waveform alive through both discriminator calls.
+                y_hat = y_hat.clone()
             if randomized:
                 wave = commons.slice_segments(
                     wave,
@@ -1432,6 +1491,8 @@ class Trainer:
                     self.config.train.segment_size,
                     dim=3,
                 )
+        if audio_only:
+            return wave, y_hat
         return wave, y_hat, spec, ids_slice, z_mask, latent
 
     def discriminator_objective(self, wave, y_hat):
@@ -1513,7 +1574,9 @@ class Trainer:
                 for i, batch in enumerate(batches):
                     if accumulating:
                         with torch.no_grad():
-                            wave, y_hat = self.generator_forward(batch, self.generator())[:2]
+                            wave, y_hat = self.generator_forward(
+                                batch, self.generator(), audio_only=True
+                            )
                     else:
                         wave, y_hat = single_output[:2]
                     with self._sync_context(self.net_d, i == len(batches) - 1):
