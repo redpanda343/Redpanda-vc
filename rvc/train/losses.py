@@ -115,7 +115,7 @@ def generator_loss_scaled(disc_outputs, scale=1.0):
     return loss, None, None
 
 
-def kl_loss(z_p, logs_q, m_p, logs_p, z_mask):
+def kl_loss(z_p, logs_q, m_p, logs_p, z_mask, frame_count=None):
     """
     Compute the Kullback-Leibler divergence loss.
 
@@ -125,11 +125,11 @@ def kl_loss(z_p, logs_q, m_p, logs_p, z_mask):
         m_p (torch.Tensor): Mean of p [b, h, t_t].
         logs_p (torch.Tensor): Log variance of p [b, h, t_t].
         z_mask (torch.Tensor): Mask for the latent variables [b, h, t_t].
+        frame_count (torch.Tensor, optional): Mean valid frames per rank under DDP.
     """
     z_p, logs_q, m_p, logs_p, z_mask = (
         z_p.float(), logs_q.float(), m_p.float(), logs_p.float(), z_mask.float()
     )
     kl = logs_p - logs_q - 0.5 + 0.5 * ((z_p - m_p) ** 2) * torch.exp(-2 * logs_p)
     kl = (kl * z_mask).sum()
-    loss = kl / z_mask.sum()
-    return loss
+    return kl / (z_mask.sum() if frame_count is None else frame_count)

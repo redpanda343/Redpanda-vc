@@ -382,7 +382,7 @@ def rvc_train_tab():
                     gpu = gr.Textbox(
                         label=i18n("GPU Number"),
                         info=i18n(
-                            "Specify the number of GPUs you wish to utilize for extracting by entering them separated by hyphens (-)."
+                            "GPU indices for feature extraction and training. Enter 0 for one GPU or 0-1 for two."
                         ),
                         placeholder=i18n("0 to ∞ separated by -"),
                         value=str(get_number_of_gpus()),
@@ -655,7 +655,7 @@ def rvc_train_tab():
                 step=1,
                 label=i18n("Batch Size"),
                 info=i18n(
-                    "It's advisable to use the highest your GPU can handle."
+                    "Clips per GPU. For the same number of clips per step, use half the batch size on two GPUs."
                 ),
                 interactive=True,
             )
@@ -817,6 +817,27 @@ def rvc_train_tab():
                     interactive=True,
                 )
             with gr.Row():
+                grad_accum_steps = gr.Slider(
+                    1,
+                    16,
+                    1,
+                    step=1,
+                    label=i18n("Gradient Accumulation Steps"),
+                    info=i18n(
+                        "Accumulates this many micro-batches per optimizer step, skipping intermediate DDP gradient syncs to improve multi-GPU scaling on PCIe."
+                    ),
+                    interactive=True,
+                )
+                ddp_reduce_dtype = gr.Radio(
+                    label=i18n("DDP Gradient Precision"),
+                    info=i18n(
+                        "Gradient communication precision for multi-GPU training. Auto uses BF16 on Ampere+ GPUs and safe FP16 on older CUDA GPUs during mixed-precision runs."
+                    ),
+                    choices=["auto", "bf16", "fp16", "fp32"],
+                    value="auto",
+                    interactive=True,
+                )
+            with gr.Row():
                 custom_pretrained = gr.Checkbox(
                     label=i18n("Custom Pretrained"),
                     info=i18n(
@@ -866,7 +887,18 @@ def rvc_train_tab():
             )
 
         def start_training(*args):
-            *arguments, warmup, decay_steps, batch_seconds, ema, schedule, final_ratio, reset = args
+            (
+                *arguments,
+                warmup,
+                decay_steps,
+                batch_seconds,
+                ema,
+                schedule,
+                final_ratio,
+                reset,
+                grad_accum,
+                reduce_dtype,
+            ) = args
             message = start_train_script(
                 *arguments,
                 warmup_steps=warmup,
@@ -876,6 +908,8 @@ def rvc_train_tab():
                 lr_schedule=schedule,
                 lr_final_ratio=final_ratio,
                 reset_optimizer=reset,
+                ddp_reduce_dtype=reduce_dtype,
+                grad_accum_steps=grad_accum,
             )
             gr.Info(message)
             return training_ui_state(args[0])
@@ -1207,6 +1241,8 @@ def rvc_train_tab():
                     lr_schedule,
                     lr_final_ratio,
                     reset_optimizer,
+                    grad_accum_steps,
+                    ddp_reduce_dtype,
                 ],
                 outputs=training_outputs,
             ).then(**wake_training_timer)

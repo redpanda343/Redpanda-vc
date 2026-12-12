@@ -655,6 +655,9 @@ def _build_train_command(
     lr_schedule: str = "exponential",
     lr_final_ratio: float = 0.1,
     reset_optimizer: bool = False,
+    ddp_reduce_dtype: str = "auto",
+    ddp_bucket_cap_mb: int = 50,
+    grad_accum_steps: int = 1,
 ):
     if version not in {"v1", "v2"}:
         raise ValueError(f"Unsupported RVC version: {version}")
@@ -714,6 +717,12 @@ def _build_train_command(
         str(lr_schedule).lower(),
         "--lr-final-ratio",
         str(float(lr_final_ratio)),
+        "--ddp-reduce-dtype",
+        str(ddp_reduce_dtype).lower(),
+        "--ddp-bucket-cap-mb",
+        str(int(ddp_bucket_cap_mb)),
+        "--grad-accum-steps",
+        str(int(grad_accum_steps)),
     ]
     if pg:
         command += ["--pretrained-g", pg]
@@ -761,6 +770,9 @@ def run_train_script(
     lr_schedule: str = "exponential",
     lr_final_ratio: float = 0.1,
     reset_optimizer: bool = False,
+    ddp_reduce_dtype: str = "auto",
+    ddp_bucket_cap_mb: int = 50,
+    grad_accum_steps: int = 1,
 ):
     command = _build_train_command(
         model_name,
@@ -788,6 +800,9 @@ def run_train_script(
         lr_schedule,
         lr_final_ratio,
         reset_optimizer,
+        ddp_reduce_dtype,
+        ddp_bucket_cap_mb,
+        grad_accum_steps,
     )
     result = subprocess.run(command)
     if result.returncode != 0:
@@ -842,6 +857,9 @@ def start_train_script(
     lr_schedule: str = "exponential",
     lr_final_ratio: float = 0.1,
     reset_optimizer: bool = False,
+    ddp_reduce_dtype: str = "auto",
+    ddp_bucket_cap_mb: int = 50,
+    grad_accum_steps: int = 1,
 ):
     command = _build_train_command(
         model_name,
@@ -869,6 +887,9 @@ def start_train_script(
         lr_schedule,
         lr_final_ratio,
         reset_optimizer,
+        ddp_reduce_dtype,
+        ddp_bucket_cap_mb,
+        grad_accum_steps,
     )
 
     on_success = None
@@ -1459,9 +1480,9 @@ def extract(**kwargs):
     help="RVC feature and model version.",
 )
 @click.option(
-    "--batch-size", type=click.IntRange(1, 50), default=8, help="Training batch size."
+    "--batch-size", type=click.IntRange(1, 50), default=8, help="Training clips per GPU."
 )
-@click.option("--gpu", type=str, default="0", help="GPU device to use.")
+@click.option("--gpu", type=str, default="0", help="Training GPU indices, e.g. 0 or 0-1.")
 @click.option(
     "--pretrained/--no-pretrained",
     default=True,
@@ -1539,6 +1560,24 @@ def extract(**kwargs):
     default=False,
     help="When resuming from G_*.pth and D_*.pth, start the optimizers without their saved moments.",
 )
+@click.option(
+    "--ddp-reduce-dtype",
+    type=click.Choice(["auto", "fp32", "bf16", "fp16"]),
+    default="auto",
+    help="DDP gradient communication precision.",
+)
+@click.option(
+    "--ddp-bucket-cap-mb",
+    type=click.IntRange(min=1),
+    default=50,
+    help="DDP gradient bucket size in MB.",
+)
+@click.option(
+    "--grad-accum-steps",
+    type=click.IntRange(min=1),
+    default=1,
+    help="Micro-batches to accumulate per optimizer step.",
+)
 def train(**kwargs):
     """Train an RVC model."""
     result = run_train_script(
@@ -1567,6 +1606,9 @@ def train(**kwargs):
         lr_schedule=kwargs["lr_schedule"],
         lr_final_ratio=kwargs["lr_final_ratio"],
         reset_optimizer=kwargs["reset_optimizer"],
+        ddp_reduce_dtype=kwargs["ddp_reduce_dtype"],
+        ddp_bucket_cap_mb=kwargs["ddp_bucket_cap_mb"],
+        grad_accum_steps=kwargs["grad_accum_steps"],
     )
     click.echo(result)
 

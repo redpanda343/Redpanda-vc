@@ -16,7 +16,7 @@ class TextAudioLoaderMultiNSFsid(torch.utils.data.Dataset):
         hparams: Hyperparameters.
     """
 
-    def __init__(self, hparams):
+    def __init__(self, hparams, compute_spec=True):
         self.audiopaths_and_text = load_filepaths_and_text(hparams.training_files)
         self.max_wav_value = hparams.max_wav_value
         self.sample_rate = hparams.sample_rate
@@ -24,6 +24,8 @@ class TextAudioLoaderMultiNSFsid(torch.utils.data.Dataset):
         self.hop_length = hparams.hop_length
         self.win_length = hparams.win_length
         self.sample_rate = hparams.sample_rate
+        self.compute_spec = compute_spec
+        self.stft_pad = (self.filter_length - self.hop_length) // 2
         self.max_sample_frames = 900
         self.min_text_len = getattr(hparams, "min_text_len", 1)
         self.max_text_len = getattr(hparams, "max_text_len", 5000)
@@ -79,17 +81,29 @@ class TextAudioLoaderMultiNSFsid(torch.utils.data.Dataset):
         dv = self.get_sid(dv)
 
         len_phone = phone.size()[0]
-        len_spec = spec.size()[-1]
-        if len_phone != len_spec:
+        if self.compute_spec:
+            len_spec = spec.size()[-1]
+            if len_phone != len_spec:
+                len_min = min(len_phone, len_spec)
+                len_wav = len_min * self.hop_length
+
+                spec = spec[:, :len_min]
+                wav = wav[:, :len_wav]
+
+                phone = phone[:len_min, :]
+                pitch = pitch[:len_min]
+                pitchf = pitchf[:len_min]
+        else:
+            # spec holds the reflect-padded waveform for batched GPU STFT.
+            len_spec = (spec.size(-1) - self.filter_length) // self.hop_length + 1
             len_min = min(len_phone, len_spec)
             len_wav = len_min * self.hop_length
-
-            spec = spec[:, :len_min]
-            wav = wav[:, :len_wav]
-
-            phone = phone[:len_min, :]
-            pitch = pitch[:len_min]
-            pitchf = pitchf[:len_min]
+            spec = spec[:, : len_wav + 2 * self.stft_pad]
+            if len_phone != len_spec:
+                wav = wav[:, :len_wav]
+                phone = phone[:len_min, :]
+                pitch = pitch[:len_min]
+                pitchf = pitchf[:len_min]
 
         return (spec, wav, phone, pitch, pitchf, dv)
 
@@ -128,8 +142,14 @@ class TextAudioLoaderMultiNSFsid(torch.utils.data.Dataset):
                 f"{sample_rate} SR doesn't match target {self.sample_rate} SR"
             )
         audio = audio[: self.max_sample_frames * self.hop_length]
-        audio_norm = audio
-        audio_norm = audio_norm.unsqueeze(0)
+        audio_norm = audio.unsqueeze(0)
+        if not self.compute_spec:
+            wav_padded = torch.nn.functional.pad(
+                audio_norm.unsqueeze(1),
+                (self.stft_pad, self.stft_pad),
+                mode="reflect",
+            ).squeeze(1)
+            return wav_padded, audio_norm
         spec = spectrogram_torch(
             audio_norm,
             self.filter_length,
@@ -164,8 +184,11 @@ class TextAudioCollateMultiNSFsid:
         return_ids (bool, optional): Whether to return sample IDs. Defaults to False.
     """
 
-    def __init__(self, return_ids=False):
+    def __init__(self, return_ids=False, defer_spec=False, filter_length=0, hop_length=0):
         self.return_ids = return_ids
+        self.defer_spec = defer_spec
+        self.filter_length = filter_length
+        self.hop_length = hop_length
 
     def __call__(self, batch):
         """
@@ -174,15 +197,23 @@ class TextAudioCollateMultiNSFsid:
         Args:
             batch (list): List of data samples.
         """
+        if self.defer_spec:
+            frame_counts = [
+                (x[0].size(1) - self.filter_length) // self.hop_length + 1
+                for x in batch
+            ]
+        else:
+            frame_counts = [x[0].size(1) for x in batch]
         _, ids_sorted_decreasing = torch.sort(
-            torch.LongTensor([x[0].size(1) for x in batch]), dim=0, descending=True
+            torch.LongTensor(frame_counts), dim=0, descending=True
         )
-        rows = [batch[i] for i in ids_sorted_decreasing.tolist()]
+        order = ids_sorted_decreasing.tolist()
+        rows = [batch[i] for i in order]
         device = rows[0][0].device
 
-        max_spec_len = max([x[0].size(1) for x in rows])
-        max_wave_len = max([x[1].size(1) for x in rows])
-        spec_lengths = torch.LongTensor([x[0].size(1) for x in rows])
+        max_spec_len = max(x[0].size(1) for x in rows)
+        max_wave_len = max(x[1].size(1) for x in rows)
+        spec_lengths = torch.LongTensor([frame_counts[i] for i in order])
         wave_lengths = torch.LongTensor([x[1].size(1) for x in rows])
         spec_padded = torch.zeros(
             len(rows), rows[0][0].size(0), max_spec_len, device=device
@@ -326,16 +357,17 @@ class DistributedBucketSampler(torch.utils.data.distributed.DistributedSampler):
                 + ids_bucket[: (rem % len_bucket)]
             )
 
-            ids_bucket = ids_bucket[self.rank :: self.num_replicas]
-
-            # batching
             batch_size = self.bucket_batch_sizes[i]
-            for j in range(len(ids_bucket) // batch_size):
-                batch = [
-                    bucket[idx]
-                    for idx in ids_bucket[j * batch_size : (j + 1) * batch_size]
+            total_batch_size = self.num_replicas * batch_size
+            for j in range(len(ids_bucket) // total_batch_size):
+                global_ids = ids_bucket[
+                    j * total_batch_size : (j + 1) * total_batch_size
                 ]
-                batches.append(batch)
+                # Pair adjacent clip lengths across ranks so no GPU pads far longer
+                # than its peers on the same step, while preserving full[::R] == rank.
+                global_ids.sort(key=lambda idx: self.lengths[bucket[idx]], reverse=True)
+                rank_ids = global_ids[self.rank :: self.num_replicas]
+                batches.append([bucket[idx] for idx in rank_ids])
 
         if self.shuffle:
             batch_ids = torch.randperm(len(batches), generator=g).tolist()

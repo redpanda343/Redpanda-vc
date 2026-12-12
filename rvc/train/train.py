@@ -5,10 +5,13 @@ os.environ["USE_LIBUV"] = "0" if sys.platform == "win32" else "1"
 import argparse
 import faulthandler
 import glob
+import inspect
 import json
 import logging
 import math
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import nullcontext
 from random import randint
 
 import torch
@@ -26,6 +29,7 @@ from rvc.train.mel_processing import (
     MultiScaleMelSpectrogramLoss,
     mel_spectrogram_torch,
     spec_to_mel_torch,
+    spectrogram_torch,
 )
 from rvc.train.utils import (
     HParams,
@@ -36,8 +40,6 @@ from rvc.train.utils import (
     summarize,
 )
 
-# Zluda hijack
-import shared.zluda
 from rvc.algorithm import commons
 from rvc.train.process.extract_model import extract_model
 
@@ -45,6 +47,8 @@ VOCODERS = ("HiFi-GAN", "RefineGAN")
 LR_SCHEDULES = ("exponential", "cosine")
 BUCKET_BOUNDARIES = (100, 200, 300, 400, 500, 600, 700, 800, 900)
 LATEST_CHECKPOINT_SUFFIX = 2333333
+BENCHMARK_WARMUP = 10
+DEFAULT_DDP_BUCKET_CAP_MB = 50
 
 # experimental settings
 randomized = True
@@ -225,11 +229,36 @@ def parse_arguments(argv=None):
     parser.add_argument(
         "--save-every-steps",
         type=int,
-        required=True,
         help="Save the G and D checkpoints every this many steps. The last step always saves them.",
     )
-    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--batch-size", type=int, default=8, help="Clips per GPU per step.")
     parser.add_argument("--gpus", default="0", help="CUDA device indices joined by -, such as 0-1.")
+    parser.add_argument(
+        "--ddp-reduce-dtype",
+        choices=("auto", "fp32", "bf16", "fp16"),
+        default="auto",
+        help=(
+            "Gradient communication precision. Auto uses BF16 on Ampere+ NCCL GPUs for mixed-precision "
+            "training, safe pre-divided FP16 on older CUDA GPUs under FP16 training, and FP32 otherwise."
+        ),
+    )
+    parser.add_argument(
+        "--ddp-bucket-cap-mb",
+        type=int,
+        default=DEFAULT_DDP_BUCKET_CAP_MB,
+        help="DDP gradient bucket size in MB. Larger buckets reduce PCIe launch overhead.",
+    )
+    parser.add_argument(
+        "--grad-accum-steps",
+        type=int,
+        default=1,
+        help="Micro-batches to accumulate per optimizer step (skips DDP sync on intermediate micro-batches).",
+    )
+    parser.add_argument(
+        "--benchmark",
+        action="store_true",
+        help=f"Time a fresh run after {BENCHMARK_WARMUP} warmup steps. Skip resume, logging and checkpoint writes.",
+    )
     parser.add_argument("--pretrained-g", default="")
     parser.add_argument("--pretrained-d", default="")
     parser.add_argument(
@@ -291,9 +320,27 @@ def parse_arguments(argv=None):
     )
     args = parser.parse_args(argv)
 
+    if args.benchmark and args.cleanup:
+        parser.error("--benchmark cannot be combined with --cleanup.")
+    try:
+        args.gpu_ids = parse_gpu_ids(args.gpus)
+    except ValueError as error:
+        parser.error(str(error))
+    if args.benchmark and len(args.gpu_ids) > 1 and not torch.cuda.is_available():
+        parser.error("A multi-GPU benchmark requires CUDA.")
+    if args.save_every_steps is None:
+        if not args.benchmark:
+            parser.error("--save-every-steps is required for training.")
+        args.save_every_steps = args.total_steps
     if args.default_pretrained and (args.pretrained_g or args.pretrained_d):
         parser.error("Choose either --default-pretrained or explicit pretrained paths.")
-    for name in ("total_steps", "save_every_steps", "batch_size"):
+    for name in (
+        "total_steps",
+        "save_every_steps",
+        "batch_size",
+        "ddp_bucket_cap_mb",
+        "grad_accum_steps",
+    ):
         if getattr(args, name) < 1:
             parser.error(f"--{name.replace('_', '-')} must be at least 1.")
     for name in ("warmup_steps", "lr_decay_steps", "max_batch_seconds"):
@@ -307,39 +354,101 @@ def parse_arguments(argv=None):
         parser.error("RVC v1 training requires HiFi-GAN at 40000 Hz.")
 
     args.experiment_dir = os.path.join(now_dir, "logs", args.model_name)
-    args.train_dtype = configured_train_dtype()
-    args.export_dtype = (
-        torch.float32 if args.train_dtype == torch.float32 else torch.float16
-    )
-    if args.train_dtype == torch.float16:
-        unreliable = fp16_unreliable_gpus(args.gpus)
-        if unreliable:
-            print(
-                f"FP16 training is unreliable on {', '.join(unreliable)}, so this run trains in FP32."
-            )
-            args.train_dtype = torch.float32
+    # Defer CUDA device property queries into worker processes so the parent
+    # never initializes an idle CUDA context on GPU 0 before mp.spawn.
+    args.configured_precision = configured_precision()
+    args.train_dtype = torch.float32
+    args.export_dtype = torch.float32
+    args.reduce_dtype = torch.float32
     args.disc_version = "v3" if args.vocoder == "RefineGAN" else args.version
     args.multiscale_mel_loss = args.vocoder == "RefineGAN"
     return args
 
 
-def configured_train_dtype():
+def available_cpu_count():
+    """Return usable CPU cores, respecting Linux affinity masks and Docker cgroup quotas."""
+    limits = [os.cpu_count() or 1]
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            affinity = len(os.sched_getaffinity(0))
+            if affinity > 0:
+                limits.append(affinity)
+        except OSError:
+            pass
+    try:
+        with open("/sys/fs/cgroup/cpu.max", "r", encoding="utf-8") as f:
+            parts = f.read().strip().split()
+            if len(parts) == 2 and parts[0] != "max":
+                quota, period = int(parts[0]), int(parts[1])
+                if quota > 0 and period > 0:
+                    limits.append(max(1, math.ceil(quota / period)))
+    except (OSError, ValueError):
+        pass
+    try:
+        with open("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "r", encoding="utf-8") as f:
+            quota = int(f.read().strip())
+        with open("/sys/fs/cgroup/cpu/cpu.cfs_period_us", "r", encoding="utf-8") as f:
+            period = int(f.read().strip())
+        if quota > 0 and period > 0:
+            limits.append(max(1, math.ceil(quota / period)))
+    except (OSError, ValueError):
+        pass
+    return max(1, min(limits))
+
+
+def parse_gpu_ids(gpus):
+    parts = [item.strip() for item in str(gpus).split("-")]
+    if not parts or any(not part for part in parts):
+        raise ValueError("--gpus must list non-negative CUDA device indices separated by -.")
+    try:
+        device_ids = [int(part) for part in parts]
+    except ValueError as error:
+        raise ValueError(
+            "--gpus must list non-negative CUDA device indices separated by -."
+        ) from error
+    if len(set(device_ids)) != len(device_ids) or any(index < 0 for index in device_ids):
+        raise ValueError("--gpus must list distinct, non-negative CUDA device indices.")
+    return device_ids
+
+
+def configured_precision():
     try:
         with open(
             os.path.join(now_dir, "assets", "config.json"), "r", encoding="utf-8"
         ) as f:
-            precision = json.load(f)["precision"]
+            return json.load(f)["precision"]
     except (FileNotFoundError, json.JSONDecodeError, KeyError):
-        return torch.float32
-    if precision == "bf16" and torch.cuda.is_available() and torch.cuda.is_bf16_supported():
-        return torch.bfloat16
-    if precision == "fp16" and torch.cuda.is_available():
-        return torch.float16
-    return torch.float32
+        return "fp32"
+
+
+def resolve_train_dtype(precision, cuda_available, bf16_supported, device_names=()):
+    if precision == "bf16" and cuda_available and bf16_supported:
+        train_dtype = torch.bfloat16
+    elif precision == "fp16" and cuda_available:
+        train_dtype = torch.float16
+    else:
+        train_dtype = torch.float32
+    export_dtype = torch.float32 if train_dtype == torch.float32 else torch.float16
+    unreliable = []
+    if train_dtype == torch.float16:
+        unreliable = [
+            name for name in device_names if "GTX16" in name.upper().replace(" ", "")
+        ]
+        if unreliable:
+            train_dtype = torch.float32
+    return train_dtype, export_dtype, unreliable
+
+
+def configured_train_dtype():
+    precision = configured_precision()
+    cuda_available = torch.cuda.is_available()
+    bf16_supported = cuda_available and torch.cuda.is_bf16_supported()
+    train_dtype, _, _ = resolve_train_dtype(precision, cuda_available, bf16_supported)
+    return train_dtype
 
 
 def fp16_unreliable_gpus(gpus):
-    names = [torch.cuda.get_device_name(int(index)) for index in gpus.split("-")]
+    names = [torch.cuda.get_device_name(index) for index in parse_gpu_ids(gpus)]
     return [name for name in names if "GTX16" in name.upper().replace(" ", "")]
 
 
@@ -424,6 +533,81 @@ def cpu_allreduce_hook(group, bucket):
     return work.get_future().then(unstage)
 
 
+def make_compress_hook(dtype):
+    """Compress DDP gradient buckets to BF16/FP16 after dividing in FP32 to prevent overflow."""
+
+    def hook(group, bucket):
+        group_to_use = group if group is not None else dist.group.WORLD
+        world_size = dist.get_world_size(group_to_use)
+        buffer = bucket.buffer()
+        buffer.div_(world_size)
+        compressed = buffer.to(dtype)
+        work = dist.all_reduce(compressed, group=group_to_use, async_op=True)
+
+        def decompress(future):
+            return buffer.copy_(future.value()[0])
+
+        return work.get_future().then(decompress)
+
+    return hook
+
+
+def ddp_reduce_dtype(args, device_ids, capabilities=None):
+    # Decide identically on every rank so all ranks execute matching collectives,
+    # even when the selected GPUs have different compute capabilities.
+    if len(device_ids) == 1 or args.ddp_reduce_dtype == "fp32":
+        return torch.float32
+    if args.ddp_reduce_dtype == "auto" and args.train_dtype == torch.float32:
+        return torch.float32
+    nccl_ready = sys.platform != "win32" and dist.is_nccl_available()
+    if args.ddp_reduce_dtype == "fp16":
+        if nccl_ready:
+            return torch.float16
+        raise ValueError("FP16 gradient communication requires Linux CUDA with NCCL.")
+    bf16_capable = False
+    if nccl_ready and torch.cuda.nccl.version() >= (2, 10):
+        if capabilities is None:
+            capabilities = [torch.cuda.get_device_capability(i) for i in device_ids]
+        bf16_capable = all(cap[0] >= 8 for cap in capabilities)
+    if args.ddp_reduce_dtype == "bf16":
+        if bf16_capable:
+            return torch.bfloat16
+        raise ValueError(
+            "BF16 gradient communication requires NCCL 2.10+ and BF16-capable GPUs."
+        )
+    if bf16_capable:
+        return torch.bfloat16
+    if nccl_ready and args.train_dtype == torch.float16:
+        return torch.float16
+    return torch.float32
+
+
+def wrap_ddp(
+    model,
+    device,
+    reduce_dtype,
+    bucket_cap_mb=DEFAULT_DDP_BUCKET_CAP_MB,
+    static_graph=False,
+):
+    options = {
+        "gradient_as_bucket_view": True,
+        "bucket_cap_mb": bucket_cap_mb,
+    }
+    if static_graph:
+        options["static_graph"] = True
+    # Cloud images can ship older PyTorch builds than requirements.txt.
+    if "batched_grad_copy" in inspect.signature(DDP).parameters:
+        options["batched_grad_copy"] = True
+    if device.type == "cuda":
+        options["device_ids"] = [device.index]
+    model = DDP(model, **options)
+    if device.type == "cuda" and dist.get_backend() == "gloo":
+        model.register_comm_hook(None, cpu_allreduce_hook)
+    elif reduce_dtype in (torch.bfloat16, torch.float16):
+        model.register_comm_hook(None, make_compress_hook(reduce_dtype))
+    return model
+
+
 def latest_checkpoint_pair(experiment_dir):
     generators = sorted(
         glob.glob(os.path.join(experiment_dir, "G_*.pth")),
@@ -449,7 +633,10 @@ def main():
 
     if torch.cuda.is_available():
         device_type = "cuda"
-        device_ids = [int(item) for item in args.gpus.split("-")]
+        device_ids = list(args.gpu_ids)
+        device_count = torch.cuda.device_count()
+        if any(index >= device_count for index in device_ids):
+            raise ValueError("--gpus must list distinct, available CUDA devices.")
     elif torch.backends.mps.is_available():
         device_type = "mps"
         device_ids = [0]
@@ -458,7 +645,7 @@ def main():
         device_ids = [0]
 
     if args.default_pretrained and (
-        args.cleanup or not any(latest_checkpoint_pair(args.experiment_dir))
+        args.benchmark or args.cleanup or not any(latest_checkpoint_pair(args.experiment_dir))
     ):
         from shared.tools.pretrained_selector import pretrained_selector
 
@@ -471,8 +658,11 @@ def main():
 
     world_size = len(device_ids)
     if world_size > 1:
-        os.environ["MASTER_ADDR"] = "localhost"
+        os.environ["MASTER_ADDR"] = "127.0.0.1"
         os.environ["MASTER_PORT"] = str(randint(20000, 55555))
+        # Avoid multi-process OpenMP/BLAS thread oversubscription under mp.spawn.
+        for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+            os.environ.setdefault(var, "1")
         mp.spawn(
             run,
             args=(world_size, args, config, device_type, device_ids),
@@ -483,23 +673,71 @@ def main():
         run(0, 1, args, config, device_type, device_ids)
 
 
+def resolve_worker_precision(rank, world_size, args, device_type, device_ids):
+    if device_type != "cuda":
+        args.train_dtype = torch.float32
+        args.export_dtype = torch.float32
+        args.reduce_dtype = torch.float32
+        return
+    device_id = device_ids[rank]
+    local_info = (
+        torch.cuda.get_device_name(device_id),
+        torch.cuda.get_device_capability(device_id),
+        bool(torch.cuda.is_bf16_supported()),
+    )
+    if world_size > 1:
+        gathered = [None] * world_size
+        dist.all_gather_object(gathered, local_info)
+    else:
+        gathered = [local_info]
+    names = [info[0] for info in gathered]
+    capabilities = [info[1] for info in gathered]
+    bf16_supported = all(info[2] for info in gathered)
+    args.train_dtype, args.export_dtype, unreliable = resolve_train_dtype(
+        args.configured_precision,
+        cuda_available=True,
+        bf16_supported=bf16_supported,
+        device_names=names,
+    )
+    if unreliable and rank == 0:
+        print(
+            f"FP16 training is unreliable on {', '.join(unreliable)}, so this run trains in FP32."
+        )
+    args.reduce_dtype = ddp_reduce_dtype(args, device_ids, capabilities=capabilities)
+
+
 def run(rank, world_size, args, config, device_type, device_ids):
     faulthandler.enable()
-    device_id = device_ids[rank]
     if world_size > 1:
+        threads = 1 if device_type == "cuda" else max(1, available_cpu_count() // world_size)
+        torch.set_num_threads(threads)
+    device_id = device_ids[rank]
+    if device_type == "cuda":
+        torch.cuda.set_device(device_id)
+        device = torch.device("cuda", device_id)
+        # Probe ZLUDA only on the assigned GPU, never in DataLoader workers.
+        import shared.zluda
+    else:
+        device = torch.device(device_type)
+    if world_size > 1:
+        backend = "gloo" if sys.platform == "win32" or device_type != "cuda" else "nccl"
+        pg_kwargs = {}
+        if (
+            backend == "nccl"
+            and device_type == "cuda"
+            and "device_id" in inspect.signature(dist.init_process_group).parameters
+        ):
+            pg_kwargs["device_id"] = device
         dist.init_process_group(
-            backend="gloo" if sys.platform == "win32" else "nccl",
+            backend=backend,
             init_method="env://",
             world_size=world_size,
             rank=rank,
+            **pg_kwargs,
         )
     try:
+        resolve_worker_precision(rank, world_size, args, device_type, device_ids)
         torch.manual_seed(config.train.seed + rank)
-        if device_type == "cuda":
-            torch.cuda.set_device(device_id)
-            device = torch.device("cuda", device_id)
-        else:
-            device = torch.device(device_type)
         Trainer(rank, world_size, args, config, device).fit()
     finally:
         if world_size > 1:
@@ -521,9 +759,13 @@ class Trainer:
             torch.bfloat16,
             torch.float16,
         )
-        self.cache_in_gpu = device.type == "cuda" and args.cache_data_in_gpu
-        self.workers = max(1, min(4, (os.cpu_count() or 1) // world_size))
+        self.cache_in_gpu = device.type == "cuda" and getattr(args, "cache_data_in_gpu", False)
+        self.grad_accum_steps = max(1, int(getattr(args, "grad_accum_steps", 1)))
+        self.workers = max(1, min(4, available_cpu_count() // world_size))
+        self.defer_spec = False
+        self.input_stream = None
         self.pending_rng = None
+        self._micro_batches = []
         self.global_step = 0
         self.loss_sums = torch.zeros(6, device=device, dtype=torch.float32)
         self.batch_count = 0
@@ -541,7 +783,9 @@ class Trainer:
 
     def fit(self):
         self.build_data()
-        last_g, last_d = latest_checkpoint_pair(self.args.experiment_dir)
+        last_g, last_d = None, None
+        if not self.args.benchmark:
+            last_g, last_d = latest_checkpoint_pair(self.args.experiment_dir)
         self.build_models(last_g)
         epoch, start_batch, extra = self.restore(last_g, last_d)
         for optimizer in (self.optim_g, self.optim_d):
@@ -551,6 +795,10 @@ class Trainer:
             self.build_lr_schedule(extra.get("lr_schedule"))
         if self.rank == 0 and self.args.ema_decay > 0:
             self.build_ema(last_g, extra.get("ema"))
+
+        if self.args.benchmark:
+            self.benchmark()
+            return
 
         if self.rank == 0:
             from torch.utils.tensorboard import SummaryWriter
@@ -594,6 +842,54 @@ class Trainer:
                 f"{self.args.model_name} | training completed at epoch {self.epoch}, step {self.global_step}"
             )
 
+    def benchmark(self):
+        """Measure completed training work, including input loading, across all ranks."""
+
+        def timestamp():
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)
+            if self.world_size > 1:
+                dist.barrier()
+            return time.perf_counter()
+
+        warmup = BENCHMARK_WARMUP
+        steps = self.args.total_steps
+        if self.rank == 0:
+            print(self.summary(1, 0, None), flush=True)
+        clips = 0
+        epoch = 1
+        micro = 0
+        start = None
+        while True:
+            self.sampler.set_epoch(epoch)
+            for batch, frame_count_cpu in self.batches():
+                if micro == 0:
+                    self.set_learning_rate(epoch)
+                if self.grad_accum_steps == 1:
+                    self.train_step(batch, frame_count_cpu=frame_count_cpu)
+                    stepped = True
+                else:
+                    stepped = self.train_micro_step(
+                        batch,
+                        micro,
+                        self.grad_accum_steps,
+                        frame_count_cpu=frame_count_cpu,
+                    )
+                    micro = 0 if stepped else micro + 1
+                if start is not None:
+                    clips += batch[0].size(0) * self.world_size
+                if stepped and self.global_step == warmup:
+                    start = timestamp()
+                if stepped and self.global_step == warmup + steps:
+                    elapsed = timestamp() - start
+                    if self.rank == 0:
+                        print(
+                            f"Benchmark | {clips} clips in {elapsed:.2f} s | "
+                            f"{clips / elapsed:.2f} clips/s | {steps / elapsed:.2f} steps/s"
+                        )
+                    return
+            epoch += 1
+
     def summary(self, epoch, start_batch, last_g):
         args, data = self.args, self.config.data
         precision = (
@@ -603,15 +899,31 @@ class Trainer:
         )
         device = f"GPU {args.gpus}" if self.device.type == "cuda" else self.device.type.upper()
         speakers = self.config.model.spk_embed_dim
+        steps_per_epoch = math.ceil(len(self.sampler) / self.grad_accum_steps)
         parts = [
             args.model_name,
             f"{args.vocoder} {data.sample_rate} Hz {args.version}",
             f"{speakers} speaker{'' if speakers == 1 else 's'}",
             f"{device} {precision}",
-            f"batch {args.batch_size}, {len(self.sampler)} steps per epoch",
-            f"{args.total_steps} total steps (~{math.ceil(args.total_steps / len(self.sampler))} epochs)",
-            f"saving every {args.save_every_steps} steps",
+            f"batch {args.batch_size} per device, {steps_per_epoch} steps per epoch",
         ]
+        if self.world_size > 1:
+            reduction = {
+                torch.bfloat16: "BF16",
+                torch.float16: "FP16",
+            }.get(args.reduce_dtype, "FP32")
+            parts.append(
+                f"DDP {dist.get_backend()} {reduction} gradients ({args.ddp_bucket_cap_mb} MB buckets), "
+                f"up to {args.batch_size * self.world_size * self.grad_accum_steps} clips/step"
+            )
+        if self.grad_accum_steps > 1:
+            parts.append(f"grad accum x{self.grad_accum_steps}")
+        if args.benchmark:
+            parts.append(f"{BENCHMARK_WARMUP} warmup + {args.total_steps} timed steps, no saves")
+        else:
+            epochs = math.ceil(args.total_steps / steps_per_epoch)
+            parts.append(f"{args.total_steps} total steps (~{epochs} epochs)")
+            parts.append(f"saving every {args.save_every_steps} steps")
         options = []
         if args.max_batch_seconds:
             sizes = self.sampler.bucket_batch_sizes
@@ -668,8 +980,24 @@ class Trainer:
 
         data = self.config.data
         max_frames = int(self.args.max_batch_seconds * data.sample_rate / data.hop_length)
-        self.dataset = TextAudioLoaderMultiNSFsid(data)
-        self.collate = TextAudioCollateMultiNSFsid()
+        is_zluda = (
+            self.device.type == "cuda"
+            and torch.cuda.get_device_name(self.device).endswith("[ZLUDA]")
+        )
+        self.defer_spec = (
+            self.device.type == "cuda"
+            and not self.cache_in_gpu
+            and not is_zluda
+            and (data.filter_length - data.hop_length) % 2 == 0
+        )
+        self.dataset = TextAudioLoaderMultiNSFsid(
+            data, compute_spec=not self.defer_spec
+        )
+        self.collate = TextAudioCollateMultiNSFsid(
+            defer_spec=self.defer_spec,
+            filter_length=data.filter_length,
+            hop_length=data.hop_length,
+        )
         self.sampler = DistributedBucketSampler(
             self.dataset,
             self.args.batch_size,
@@ -685,6 +1013,9 @@ class Trainer:
             )
             sys.exit(1)
         if not self.cache_in_gpu:
+            self.input_stream = (
+                torch.cuda.Stream(device=self.device) if self.device.type == "cuda" else None
+            )
             self.loader = DataLoader(
                 self.dataset,
                 num_workers=self.workers,
@@ -693,7 +1024,8 @@ class Trainer:
                 collate_fn=self.collate,
                 batch_sampler=self.sampler,
                 persistent_workers=True,
-                prefetch_factor=8,
+                # Each rank has its own pinned queue of padded audio and features.
+                prefetch_factor=max(2, 8 // self.world_size),
             )
 
     def build_models(self, last_g):
@@ -760,14 +1092,24 @@ class Trainer:
         else:
             self.fn_mel_loss = torch.nn.L1Loss()
 
-        if self.world_size > 1 and self.device.type == "cuda":
-            net_g = DDP(net_g, device_ids=[self.device.index], gradient_as_bucket_view=True)
-            net_d = DDP(net_d, device_ids=[self.device.index], gradient_as_bucket_view=True)
-            if dist.get_backend() == "gloo":
-                net_g.register_comm_hook(None, cpu_allreduce_hook)
-                net_d.register_comm_hook(None, cpu_allreduce_hook)
+        if self.world_size > 1:
+            bucket_cap_mb = getattr(args, "ddp_bucket_cap_mb", DEFAULT_DDP_BUCKET_CAP_MB)
+            net_g = wrap_ddp(
+                net_g,
+                self.device,
+                args.reduce_dtype,
+                bucket_cap_mb=bucket_cap_mb,
+                static_graph=self.grad_accum_steps == 1,
+            )
+            net_d = wrap_ddp(
+                net_d,
+                self.device,
+                args.reduce_dtype,
+                bucket_cap_mb=bucket_cap_mb,
+                static_graph=False,
+            )
         self.net_g, self.net_d = net_g, net_d
-        self.freeze_discriminator = self.device.type == "cuda"
+        self.freeze_discriminator = self.device.type == "cuda" or self.world_size > 1
         self.net_d_for_generator = (
             net_d.module if self.freeze_discriminator and hasattr(net_d, "module") else net_d
         )
@@ -897,11 +1239,26 @@ class Trainer:
 
     def batches(self):
         if not self.cache_in_gpu:
+            pending_events = []
             for batch in self.loader:
-                if self.device.type == "cuda":
-                    yield [tensor.to(self.device, non_blocking=True) for tensor in batch]
-                else:
-                    yield [tensor.to(self.device) for tensor in batch]
+                frame_count_cpu = float(batch[5].sum().item())
+                if self.input_stream is None:
+                    yield [tensor.to(self.device) for tensor in batch], frame_count_cpu
+                    continue
+                # Keep at most one prefetched batch ahead on GPU to bound VRAM
+                # while overlapping H2D transfer with the previous step's compute.
+                if len(pending_events) >= 2:
+                    self.input_stream.wait_event(pending_events.pop(0))
+                compute = torch.cuda.current_stream(self.device)
+                with torch.cuda.stream(self.input_stream):
+                    inputs = [tensor.to(self.device, non_blocking=True) for tensor in batch]
+                compute.wait_stream(self.input_stream)
+                for tensor in inputs:
+                    tensor.record_stream(compute)
+                yield inputs, frame_count_cpu
+                done = torch.cuda.Event()
+                done.record(compute)
+                pending_events.append(done)
             return
         if self.cache is None:
             loader = DataLoader(
@@ -913,7 +1270,8 @@ class Trainer:
             ]
         for indices in self.sampler:
             batch = self.collate([self.cache[index] for index in indices])
-            yield [tensor.to(self.device, non_blocking=True) for tensor in batch]
+            frame_count_cpu = float(batch[5].sum().item())
+            yield [tensor.to(self.device, non_blocking=True) for tensor in batch], frame_count_cpu
 
     def train_epoch(self, epoch, start_batch):
         self.sampler.set_epoch(epoch, start_batch)
@@ -922,13 +1280,32 @@ class Trainer:
         self.epoch = epoch
         self.epoch_step = start_batch
         self.update_postfix()
-        for batch in self.batches():
+        total_batches = len(self.sampler)
+        micro = 0
+        micro_target = min(self.grad_accum_steps, max(1, total_batches - self.epoch_step))
+        for batch, frame_count_cpu in self.batches():
             if self.pending_rng is not None:
                 self.restore_rng(self.pending_rng)
                 self.pending_rng = None
-            self.set_learning_rate(epoch)
-            self.train_step(batch)
+            if micro == 0:
+                self.set_learning_rate(epoch)
+                micro_target = min(
+                    self.grad_accum_steps, max(1, total_batches - self.epoch_step)
+                )
+            if self.grad_accum_steps == 1:
+                self.train_step(batch, frame_count_cpu=frame_count_cpu)
+                stepped = True
+            else:
+                stepped = self.train_micro_step(
+                    batch,
+                    micro,
+                    micro_target,
+                    frame_count_cpu=frame_count_cpu,
+                )
+                micro = 0 if stepped else micro + 1
             self.epoch_step += 1
+            if not stepped:
+                continue
             self.progress.update(1)
             final = self.global_step >= self.args.total_steps
             if final or self.global_step % self.args.save_every_steps == 0:
@@ -965,9 +1342,7 @@ class Trainer:
             for group in optimizer.param_groups:
                 group["lr"] = group["initial_lr"] * factor
 
-    def optimizer_step(self, optimizer, net, loss, log_grad_norm, update_scaler, before_step=None):
-        optimizer.zero_grad()
-        self.scaler.scale(loss).backward()
+    def finish_optimizer_step(self, optimizer, net, log_grad_norm, update_scaler, before_step=None):
         norm = None
         if log_grad_norm:
             self.scaler.unscale_(optimizer)
@@ -1003,72 +1378,204 @@ class Trainer:
         )
         return self.fn_mel_loss(wave_mel, y_hat_mel) * config.train.c_mel
 
-    def train_step(self, batch):
-        config = self.config
-        self.last_batch = None
-        phone, phone_lengths, pitch, pitchf, spec, spec_lengths, wave, _, sid = batch
-        log_grad_norms = self.rank == 0 and (self.global_step + 1) % self.log_interval == 0
+    def prepare_spec(self, spec, spec_lengths):
+        if not self.defer_spec:
+            return spec
+        data = self.config.data
+        with torch.amp.autocast(device_type=self.device.type, enabled=False):
+            spec = spectrogram_torch(
+                spec.squeeze(1).float(),
+                data.filter_length,
+                data.hop_length,
+                data.win_length,
+                center=False,
+                padded=True,
+            )
+            mask = commons.sequence_mask(spec_lengths, spec.size(2)).unsqueeze(1).to(spec.dtype)
+            return spec * mask
 
+    def start_frame_count_sync(self, spec_lengths, frame_count_cpu=None):
+        if self.world_size <= 1:
+            return None
+        # On Gloo (Windows/CPU), sum spec_lengths on CPU before H2D transfer so we
+        # never force a blocking GPU-to-CPU sync at the start of a step.
+        if dist.get_backend() == "gloo":
+            if frame_count_cpu is not None:
+                frame_count = torch.tensor(frame_count_cpu, dtype=torch.float32)
+            else:
+                frame_count = spec_lengths.sum(dtype=torch.float32).cpu()
+        else:
+            frame_count = spec_lengths.sum(dtype=torch.float32)
+        return frame_count, dist.all_reduce(frame_count, async_op=True)
+
+    def finish_frame_count_sync(self, frame_state):
+        if frame_state is None:
+            return None
+        frame_count, frame_work = frame_state
+        frame_work.wait()
+        # DDP averages gradients, so divide by the mean frame count per rank.
+        if frame_count.device != self.device:
+            return frame_count.div_(self.world_size).to(self.device)
+        return frame_count.div_(self.world_size)
+
+    def generator_forward(self, batch, generator):
+        phone, phone_lengths, pitch, pitchf, spec, spec_lengths, wave, _, sid = batch
+        spec = self.prepare_spec(spec, spec_lengths)
         with self.autocast():
-            y_hat, ids_slice, _, z_mask, (_, z_p, m_p, logs_p, _, logs_q) = self.net_g(
+            y_hat, ids_slice, _, z_mask, latent = generator(
                 phone, phone_lengths, pitch, pitchf, spec, spec_lengths, sid
             )
             if randomized:
                 wave = commons.slice_segments(
                     wave,
-                    ids_slice * config.data.hop_length,
-                    config.train.segment_size,
+                    ids_slice * self.config.data.hop_length,
+                    self.config.train.segment_size,
                     dim=3,
                 )
+        return wave, y_hat, spec, ids_slice, z_mask, latent
 
-        for discriminator_step in range(d_step_per_g_step):
-            last_discriminator_step = discriminator_step + 1 == d_step_per_g_step
-            with self.autocast():
-                y_d_hat_r, y_d_hat_g, _, _ = self.net_d(wave, y_hat.detach())
-            loss_disc, _, _ = discriminator_loss(y_d_hat_r, y_d_hat_g)
-            grad_norm_d = self.optimizer_step(
-                self.optim_d,
-                self.net_d,
-                loss_disc,
-                log_grad_norms and last_discriminator_step,
-                update_scaler=not last_discriminator_step,
-            )
-
-        if self.freeze_discriminator:
-            self.optim_d.zero_grad(set_to_none=True)
-            self.net_d.requires_grad_(False)
-
+    def discriminator_objective(self, wave, y_hat):
         with self.autocast():
-            _, y_d_hat_g, fmap_r, fmap_g = self.net_d_for_generator(wave, y_hat)
+            real, fake, _, _ = self.net_d(wave, y_hat.detach())
+        return discriminator_loss(real, fake)[0]
+
+    def generator_objective(self, generated, frame_count, clip_weight):
+        wave, y_hat, spec, ids_slice, z_mask, (_, z_p, m_p, logs_p, _, logs_q) = generated
+        with self.autocast():
+            _, fake, fmap_r, fmap_g = self.net_d_for_generator(wave, y_hat)
 
         loss_mel = self.mel_loss(wave, y_hat, spec, ids_slice)
-        loss_kl = kl_loss(z_p, logs_q, m_p, logs_p, z_mask) * config.train.c_kl
         loss_fm = feature_loss(fmap_r, fmap_g)
-        loss_gen, _ = generator_loss(y_d_hat_g)
-        loss_gen_all = loss_gen + loss_fm + loss_mel + loss_kl
-        grad_norm_g = self.optimizer_step(
+        loss_gen = generator_loss(fake)[0]
+        # KL already uses the whole update's valid frame count. The other
+        # losses are per-clip means, including when buckets have different sizes.
+        loss_kl = kl_loss(z_p, logs_q, m_p, logs_p, z_mask, frame_count) * self.config.train.c_kl
+        if clip_weight != 1.0:
+            loss_mel = loss_mel * clip_weight
+            loss_fm = loss_fm * clip_weight
+            loss_gen = loss_gen * clip_weight
+        total = loss_gen + loss_fm + loss_mel + loss_kl
+        return total, loss_gen, loss_fm, loss_mel, loss_kl
+
+    def train_step(self, batch, frame_count_cpu=None):
+        self._train_batches([batch], frame_count_cpu)
+
+    def train_micro_step(self, batch, micro_index, total_micro_steps, frame_count_cpu=None):
+        # Buffer inputs so both passes can use the group's true clip and frame counts.
+        if micro_index == 0:
+            self._micro_batches.clear()
+            self.last_batch = None
+        self._micro_batches.append((batch, frame_count_cpu))
+        if micro_index + 1 < total_micro_steps:
+            return False
+
+        batches, counts = zip(*self._micro_batches)
+        self._micro_batches.clear()
+        self._train_batches(batches, None if None in counts else sum(counts))
+        return True
+
+    @staticmethod
+    def _sync_context(model, last):
+        if last or not hasattr(model, "no_sync"):
+            return nullcontext()
+        return model.no_sync()
+
+    def _train_batches(self, batches, frame_count_cpu):
+        self.last_batch = None
+        log_grad_norms = (
+            not self.args.benchmark
+            and self.rank == 0
+            and (self.global_step + 1) % self.log_interval == 0
+        )
+        accumulating = len(batches) > 1
+        lengths = torch.cat([b[5] for b in batches]) if accumulating else batches[0][5]
+        frame_state = self.start_frame_count_sync(lengths, frame_count_cpu)
+        clips = sum(b[0].size(0) for b in batches)
+        weights = [b[0].size(0) / clips for b in batches]
+
+        # A single batch can reuse its generator graph. For accumulation, replay
+        # the same crops, dropout and vocoder noise after updating D. Fork only
+        # this rank's RNGs so the extra forward doesn't advance training RNG.
+        self.optim_g.zero_grad(set_to_none=True)
+        single_output = None if accumulating else self.generator_forward(batches[0], self.net_g)
+        for discriminator_step in range(d_step_per_g_step):
+            last_d = discriminator_step + 1 == d_step_per_g_step
+            self.optim_d.zero_grad(set_to_none=True)
+            disc_losses = []
+            replay = (
+                torch.random.fork_rng(
+                    devices=[] if self.device.type == "cpu" else [self.device],
+                    device_type=self.device.type,
+                )
+                if accumulating else nullcontext()
+            )
+            with replay:
+                for i, batch in enumerate(batches):
+                    if accumulating:
+                        with torch.no_grad():
+                            wave, y_hat = self.generator_forward(batch, self.generator())[:2]
+                    else:
+                        wave, y_hat = single_output[:2]
+                    with self._sync_context(self.net_d, i == len(batches) - 1):
+                        loss = self.discriminator_objective(wave, y_hat)
+                        if accumulating:
+                            loss = loss * weights[i]
+                        self.scaler.scale(loss).backward()
+                    disc_losses.append(loss.detach())
+            grad_norm_d = self.finish_optimizer_step(
+                self.optim_d, self.net_d, log_grad_norms and last_d, update_scaler=not last_d
+            )
+
+        self.optim_d.zero_grad(set_to_none=True)
+        frame_count = self.finish_frame_count_sync(frame_state)
+        if accumulating and frame_count is None:
+            frame_count = lengths.sum(dtype=torch.float32)
+
+        # Every generator gradient must see the updated discriminator.
+        if self.freeze_discriminator:
+            self.net_d.requires_grad_(False)
+        try:
+            losses = None
+            for i, batch in enumerate(batches):
+                with self._sync_context(self.net_g, i == len(batches) - 1):
+                    generated = (
+                        self.generator_forward(batch, self.net_g) if accumulating else single_output
+                    )
+                    total, adv, fm, mel, kl = self.generator_objective(
+                        generated, frame_count, weights[i]
+                    )
+                    self.scaler.scale(total).backward()
+                if not self.args.benchmark:
+                    values = torch.stack(
+                        [t.detach() for t in (total, disc_losses[i], adv, fm, mel, kl)]
+                    ).float()
+                    losses = values if losses is None else losses + values
+                    if i == len(batches) - 1:
+                        spec, ids_slice = generated[2:4]
+                        self.last_batch = (spec, ids_slice, generated[1].detach())
+                del generated
+        finally:
+            if self.freeze_discriminator:
+                self.net_d.requires_grad_(True)
+
+        grad_norm_g = self.finish_optimizer_step(
             self.optim_g,
             self.net_g,
-            loss_gen_all,
             log_grad_norms,
             update_scaler=True,
             before_step=self.exporter.wait_for_staging if self.exporter else None,
         )
-
-        if self.freeze_discriminator:
-            self.net_d.requires_grad_(True)
         if self.ema is not None:
             self.ema.update()
-
         self.global_step += 1
-        self.record_losses(
-            (loss_gen_all, loss_disc, loss_gen, loss_fm, loss_mel, loss_kl),
-            (grad_norm_d, grad_norm_g),
-        )
-        self.last_batch = (spec, ids_slice, y_hat)
+        if not self.args.benchmark:
+            self.record_losses(losses, (grad_norm_d, grad_norm_g))
 
     def record_losses(self, losses, grad_norms):
-        self.loss_sums.add_(torch.stack([loss.detach() for loss in losses]).float())
+        if isinstance(losses, torch.Tensor):
+            self.loss_sums.add_(losses.detach().float())
+        else:
+            self.loss_sums.add_(torch.stack([loss.detach() for loss in losses]).float())
         self.batch_count += 1
         if self.global_step % self.log_interval != 0:
             return

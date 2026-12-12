@@ -6,7 +6,7 @@ mel_basis = {}
 hann_window = {}
 
 
-def spectrogram_torch(y, n_fft, hop_size, win_size, center=False):
+def spectrogram_torch(y, n_fft, hop_size, win_size, center=False, padded=False):
     """
     Compute the spectrogram of a signal using STFT.
 
@@ -16,6 +16,7 @@ def spectrogram_torch(y, n_fft, hop_size, win_size, center=False):
         hop_size (int): Hop size between frames.
         win_size (int): Window size.
         center (bool, optional): Whether to center the window. Defaults to False.
+        padded (bool, optional): Whether y is already reflect-padded by (n_fft - hop_size) // 2 on each side.
     """
     global hann_window
     dtype_device = str(y.dtype) + "_" + str(y.device)
@@ -25,12 +26,13 @@ def spectrogram_torch(y, n_fft, hop_size, win_size, center=False):
             dtype=y.dtype, device=y.device
         )
 
-    y = torch.nn.functional.pad(
-        y.unsqueeze(1),
-        (int((n_fft - hop_size) / 2), int((n_fft - hop_size) / 2)),
-        mode="reflect",
-    )
-    y = y.squeeze(1)
+    if not padded:
+        y = torch.nn.functional.pad(
+            y.unsqueeze(1),
+            (int((n_fft - hop_size) / 2), int((n_fft - hop_size) / 2)),
+            mode="reflect",
+        )
+        y = y.squeeze(1)
 
     spec = torch.stft(
         y,
