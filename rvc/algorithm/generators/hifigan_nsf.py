@@ -6,7 +6,7 @@ from torch.nn.utils import remove_weight_norm
 from torch.nn.utils.parametrizations import weight_norm
 from torch.utils.checkpoint import checkpoint
 
-from rvc.algorithm.commons import init_weights
+from rvc.algorithm.commons import init_kaiming_weights, init_weights
 from rvc.algorithm.residuals import LRELU_SLOPE, ResBlock
 
 
@@ -280,7 +280,8 @@ class HiFiGANNSFGenerator(torch.nn.Module):
         )
 
         self.conv_post = torch.nn.Conv1d(channels[-1], 1, 7, 1, padding=3, bias=False)
-        self.ups.apply(init_weights)
+        self.ups.apply(init_kaiming_weights)
+        self.noise_convs.apply(init_weights)
         self.conv_post.apply(init_weights)
 
         if gin_channels != 0:
