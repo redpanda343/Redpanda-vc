@@ -72,6 +72,10 @@ class MultiHeadAttention(torch.nn.Module):
         torch.nn.init.xavier_uniform_(self.conv_q.weight)
         torch.nn.init.xavier_uniform_(self.conv_k.weight)
         torch.nn.init.xavier_uniform_(self.conv_v.weight)
+        torch.nn.init.xavier_uniform_(self.conv_o.weight)
+        for conv in (self.conv_q, self.conv_k, self.conv_v, self.conv_o):
+            if conv.bias is not None:
+                torch.nn.init.zeros_(conv.bias)
 
         if proximal_init:
             with torch.no_grad():

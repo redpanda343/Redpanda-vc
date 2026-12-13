@@ -120,10 +120,22 @@ class TextEncoder(torch.nn.Module):
         self.lrelu = torch.nn.LeakyReLU(0.1, inplace=True)
         self.emb_pitch = torch.nn.Embedding(256, hidden_channels) if f0 else None
 
+        # Match VITS embedding scaling so multiplying by sqrt(hidden_channels)
+        # in forward() produces ~unit-variance inputs into Post-LN layer 0.
+        inv_scale = hidden_channels**-0.5
+        torch.nn.init.normal_(
+            self.emb_phone.weight, 0.0, inv_scale / math.sqrt(embedding_dim)
+        )
+        torch.nn.init.zeros_(self.emb_phone.bias)
+        if self.emb_pitch is not None:
+            torch.nn.init.normal_(self.emb_pitch.weight, 0.0, inv_scale)
+
         self.encoder = Encoder(
             hidden_channels, filter_channels, n_heads, n_layers, kernel_size, p_dropout
         )
         self.proj = torch.nn.Conv1d(hidden_channels, out_channels * 2, 1)
+        torch.nn.init.normal_(self.proj.weight, 0.0, 0.01)
+        torch.nn.init.zeros_(self.proj.bias)
 
     def forward(
         self,
@@ -186,6 +198,8 @@ class PosteriorEncoder(torch.nn.Module):
             gin_channels=gin_channels,
         )
         self.proj = torch.nn.Conv1d(hidden_channels, out_channels * 2, 1)
+        torch.nn.init.normal_(self.proj.weight, 0.0, 0.01)
+        torch.nn.init.zeros_(self.proj.bias)
 
     def forward(
         self, x: torch.Tensor, x_lengths: torch.Tensor, g: Optional[torch.Tensor] = None

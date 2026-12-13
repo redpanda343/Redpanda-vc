@@ -212,6 +212,7 @@ class SineGenerator(nn.Module):
             nn.Linear(self.dim, 1, bias=False),
             nn.Tanh(),
         )
+        nn.init.constant_(self.merge[0].weight, 1.0 / self.dim)
 
     def _f02uv(self, f0):
         # generate uv signal

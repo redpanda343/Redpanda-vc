@@ -1,5 +1,6 @@
 import torch
 from typing import Optional
+from torch.nn.utils import parametrize
 
 
 def init_weights(m, mean=0.0, std=0.01):
@@ -13,7 +14,15 @@ def init_weights(m, mean=0.0, std=0.01):
     """
     classname = m.__class__.__name__
     if classname.find("Conv") != -1:
-        m.weight.data.normal_(mean, std)
+        with torch.no_grad():
+            if parametrize.is_parametrized(m, "weight"):
+                # Reassign through the parametrization right_inverse so both
+                # weight_g (original0) and weight_v (original1) match N(mean, std).
+                m.weight = torch.empty_like(m.weight).normal_(mean, std)
+            else:
+                m.weight.normal_(mean, std)
+            if m.bias is not None:
+                m.bias.zero_()
 
 
 class _LeakyReLU(torch.autograd.Function):

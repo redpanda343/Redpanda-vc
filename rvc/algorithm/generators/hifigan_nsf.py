@@ -158,6 +158,8 @@ class SourceModuleHnNSF(torch.nn.Module):
             sample_rate, harmonic_num, sine_amp, add_noise_std, voiced_threshod
         )
         self.l_linear = torch.nn.Linear(harmonic_num + 1, 1)
+        torch.nn.init.constant_(self.l_linear.weight, 1.0 / (harmonic_num + 1))
+        torch.nn.init.zeros_(self.l_linear.bias)
         self.l_tanh = torch.nn.Tanh()
 
     def forward(self, x: torch.Tensor, upsample_factor: int = 1):
@@ -279,6 +281,7 @@ class HiFiGANNSFGenerator(torch.nn.Module):
 
         self.conv_post = torch.nn.Conv1d(channels[-1], 1, 7, 1, padding=3, bias=False)
         self.ups.apply(init_weights)
+        self.conv_post.apply(init_weights)
 
         if gin_channels != 0:
             self.cond = torch.nn.Conv1d(gin_channels, upsample_initial_channel, 1)
