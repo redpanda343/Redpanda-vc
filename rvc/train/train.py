@@ -57,6 +57,10 @@ BUCKET_BOUNDARIES = (100, 200, 300, 400, 500, 600, 700, 800, 900)
 LATEST_CHECKPOINT_SUFFIX = 2333333
 BENCHMARK_WARMUP = 10
 DEFAULT_DDP_BUCKET_CAP_MB = 50
+DEFAULT_WARMUP_STEPS = 200
+DEFAULT_GRAD_CLIP_NORM = 500.0
+DEFAULT_WEIGHT_DECAY = 0.01
+MIN_ADAM_EPS = 1e-8
 
 # experimental settings
 randomized = True
@@ -287,8 +291,26 @@ def parse_arguments(argv=None):
     parser.add_argument(
         "--warmup-steps",
         type=int,
-        default=0,
-        help="Ramp the learning rate up over this many steps.",
+        default=DEFAULT_WARMUP_STEPS,
+        help="Ramp the learning rate up linearly over this many steps (0 disables warmup).",
+    )
+    parser.add_argument(
+        "--learning-rate",
+        type=float,
+        default=None,
+        help="Override the config's starting learning rate (e.g. 2e-4).",
+    )
+    parser.add_argument(
+        "--d-lr-ratio",
+        type=float,
+        default=None,
+        help="Discriminator learning rate multiplier relative to the generator (default: 1.0).",
+    )
+    parser.add_argument(
+        "--grad-clip-norm",
+        type=float,
+        default=DEFAULT_GRAD_CLIP_NORM,
+        help="Clip generator and discriminator global gradient norms to this threshold (0 disables clipping).",
     )
     parser.add_argument(
         "--lr-decay-steps",
@@ -350,9 +372,13 @@ def parse_arguments(argv=None):
     ):
         if getattr(args, name) < 1:
             parser.error(f"--{name.replace('_', '-')} must be at least 1.")
-    for name in ("warmup_steps", "lr_decay_steps", "max_batch_seconds"):
+    for name in ("warmup_steps", "lr_decay_steps", "max_batch_seconds", "grad_clip_norm"):
         if not getattr(args, name) >= 0:
             parser.error(f"--{name.replace('_', '-')} cannot be negative.")
+    if args.learning_rate is not None and not args.learning_rate > 0:
+        parser.error("--learning-rate must be above 0.")
+    if args.d_lr_ratio is not None and not args.d_lr_ratio > 0:
+        parser.error("--d-lr-ratio must be above 0.")
     if not 0 <= args.ema_decay < 1:
         parser.error("--ema-decay must be at least 0 and below 1.")
     if not 0 < args.lr_final_ratio <= 1:
@@ -587,6 +613,36 @@ def ddp_reduce_dtype(args, device_ids, capabilities=None):
     if nccl_ready and args.train_dtype == torch.float16:
         return torch.float16
     return torch.float32
+
+
+def build_optimizer_param_groups(model, weight_decay=DEFAULT_WEIGHT_DECAY):
+    """Exclude biases, 1D scale/norm tensors, embeddings, and weight_norm direction vectors from decay."""
+    no_decay_ids = {
+        id(module.weight)
+        for module in model.modules()
+        if isinstance(module, torch.nn.Embedding)
+    }
+    decay, no_decay = [], []
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        # Decoupled weight decay on scale-invariant weight_norm direction vectors
+        # (original1 / weight_v) shrinks ||v|| without shrinking ||W||, raising the
+        # effective LR (~1 / ||v||) and destabilizing high-LR training.
+        if (
+            id(param) in no_decay_ids
+            or param.ndim <= 1
+            or name.endswith((".bias", ".original1", ".weight_v"))
+        ):
+            no_decay.append(param)
+        else:
+            decay.append(param)
+    groups = []
+    if decay:
+        groups.append({"params": decay, "weight_decay": weight_decay})
+    if no_decay:
+        groups.append({"params": no_decay, "weight_decay": 0.0})
+    return groups
 
 
 def wrap_ddp(
@@ -827,6 +883,31 @@ class Trainer:
         self.epoch = 0
         self.epoch_step = 0
         self.logged_losses = None
+        self._skipped_steps = {"D": 0, "G": 0}
+
+    def _apply_lr_overrides(self):
+        if self.args.learning_rate is not None:
+            new_g_initial = self.args.learning_rate * g_lr_coeff
+            for group in self.optim_g.param_groups:
+                old_initial = group["initial_lr"]
+                scale = new_g_initial / old_initial if old_initial > 0 else 1.0
+                group["initial_lr"] = new_g_initial
+                group["lr"] = group["lr"] * scale
+            if self.args.d_lr_ratio is None:
+                new_d_initial = self.args.learning_rate * d_lr_coeff
+                for group in self.optim_d.param_groups:
+                    old_initial = group["initial_lr"]
+                    scale = new_d_initial / old_initial if old_initial > 0 else 1.0
+                    group["initial_lr"] = new_d_initial
+                    group["lr"] = group["lr"] * scale
+        if self.args.d_lr_ratio is not None:
+            g_initial = self.optim_g.param_groups[0]["initial_lr"]
+            new_d_initial = g_initial * self.args.d_lr_ratio
+            for group in self.optim_d.param_groups:
+                old_initial = group["initial_lr"]
+                scale = new_d_initial / old_initial if old_initial > 0 else 1.0
+                group["initial_lr"] = new_d_initial
+                group["lr"] = group["lr"] * scale
 
     def fit(self):
         self.build_data()
@@ -838,6 +919,10 @@ class Trainer:
         for optimizer in (self.optim_g, self.optim_d):
             for group in optimizer.param_groups:
                 group.setdefault("initial_lr", group["lr"])
+        if last_g and (
+            self.args.learning_rate is not None or self.args.d_lr_ratio is not None
+        ):
+            self._apply_lr_overrides()
         if self.args.lr_schedule == "cosine":
             self.build_lr_schedule(extra.get("lr_schedule"))
         if self.rank == 0 and self.args.ema_decay > 0:
@@ -858,6 +943,13 @@ class Trainer:
 
         if self.rank == 0:
             print(self.summary(epoch, start_batch, last_g))
+            max_dup = getattr(self.sampler, "max_bucket_duplication", 1.0)
+            if max_dup > 2.0:
+                print(
+                    f"Warning: at least one length bucket has fewer clips than the global "
+                    f"batch size (up to {max_dup:.1f}x clip duplication per batch). "
+                    f"Consider lowering --batch-size or using a larger dataset."
+                )
         total_steps = self.args.total_steps
         finished = self.global_step >= total_steps
         if finished and self.rank == 0:
@@ -987,6 +1079,14 @@ class Trainer:
             options.append(
                 f"max {args.max_batch_seconds:g} s audio per batch ({min(sizes)}-{max(sizes)} clips)"
             )
+        g_lr = self.optim_g.param_groups[0]["initial_lr"]
+        d_lr = self.optim_d.param_groups[0]["initial_lr"]
+        if math.isclose(g_lr, d_lr):
+            options.append(f"lr {g_lr:g}")
+        else:
+            options.append(f"lr G {g_lr:g} / D {d_lr:g}")
+        if args.grad_clip_norm > 0:
+            options.append(f"grad clip {args.grad_clip_norm:g}")
         if args.warmup_steps:
             options.append(f"{args.warmup_steps} warmup steps")
         if self.lr_schedule is not None:
@@ -1148,18 +1248,25 @@ class Trainer:
         else:
             optimizer = torch.optim.AdamW
             options = {"fused": self.device.type == "cuda"}
+        base_lr = (
+            args.learning_rate
+            if args.learning_rate is not None
+            else config.train.learning_rate
+        )
+        d_ratio = args.d_lr_ratio if args.d_lr_ratio is not None else d_lr_coeff
+        adam_eps = max(float(config.train.eps), MIN_ADAM_EPS)
         self.optim_g = optimizer(
-            net_g.parameters(),
-            config.train.learning_rate * g_lr_coeff,
+            build_optimizer_param_groups(net_g),
+            base_lr * g_lr_coeff,
             betas=config.train.betas,
-            eps=config.train.eps,
+            eps=adam_eps,
             **options,
         )
         self.optim_d = optimizer(
-            net_d.parameters(),
-            config.train.learning_rate * d_lr_coeff,
+            build_optimizer_param_groups(net_d),
+            base_lr * d_ratio,
             betas=config.train.betas,
-            eps=config.train.eps,
+            eps=adam_eps,
             **options,
         )
         if args.multiscale_mel_loss:
@@ -1267,8 +1374,9 @@ class Trainer:
         start_factor = 1.0
         if self.global_step:
             group = self.optim_g.param_groups[0]
-            start_factor = (
-                group["lr"] / group["initial_lr"] / self.warmup_ramp(self.global_step - 1)
+            start_factor = min(
+                1.0,
+                group["lr"] / group["initial_lr"] / self.warmup_ramp(self.global_step - 1),
             )
         self.lr_schedule = dict(
             target,
@@ -1405,7 +1513,10 @@ class Trainer:
         start, start_factor = schedule["start_step"], schedule["start_factor"]
         end = min(schedule["final_ratio"], start_factor)
         span = schedule["total_steps"] - 1 - start
-        progress = min(1.0, max(0, step - start) / span) if span > 0 else 1.0
+        if span <= 0:
+            progress = 0.0 if step < start else 1.0
+        else:
+            progress = min(1.0, max(0, step - start) / span)
         return end + (start_factor - end) * 0.5 * (1 + math.cos(math.pi * progress))
 
     def set_learning_rate(self, epoch):
@@ -1419,17 +1530,82 @@ class Trainer:
             for group in optimizer.param_groups:
                 group["lr"] = group["initial_lr"] * factor
 
-    def finish_optimizer_step(self, optimizer, net, log_grad_norm, update_scaler, before_step=None):
+    def _grads_finite(self, norm):
+        if not isinstance(norm, torch.Tensor):
+            return math.isfinite(norm)
+        finite = torch.isfinite(norm)
+        if self.world_size > 1:
+            flag = finite.to(dtype=torch.int32)
+            if dist.get_backend() == "gloo" and flag.is_cuda:
+                flag = flag.cpu()
+            dist.all_reduce(flag, op=dist.ReduceOp.MIN)
+            return bool(flag.item())
+        return bool(finite.item())
+
+    def finish_optimizer_step(
+        self,
+        optimizer,
+        net,
+        log_grad_norm,
+        update_scaler,
+        before_step=None,
+        label="model",
+    ):
         norm = None
-        if log_grad_norm:
-            self.scaler.unscale_(optimizer)
-            norm = commons.grad_norm(net.parameters())
+        clip_norm = self.args.grad_clip_norm
+        scaler_enabled = self.scaler.is_enabled()
+        check_finite = not scaler_enabled and not self.args.benchmark
+
+        if scaler_enabled:
+            if clip_norm > 0:
+                self.scaler.unscale_(optimizer)
+                norm = torch.nn.utils.clip_grad_norm_(
+                    net.parameters(),
+                    clip_norm,
+                    error_if_nonfinite=False,
+                    foreach=None,
+                )
+            elif log_grad_norm:
+                self.scaler.unscale_(optimizer)
+                norm = commons.grad_norm(net.parameters())
+            if before_step is not None:
+                before_step()
+            self.scaler.step(optimizer)
+            if update_scaler:
+                self.scaler.update()
+            return norm if log_grad_norm else None, True
+
+        if clip_norm > 0 or log_grad_norm or check_finite:
+            params = [p for p in net.parameters() if p.grad is not None]
+            norm = (
+                commons.grad_norm(params)
+                if params
+                else torch.tensor(0.0, device=self.device)
+            )
+            if check_finite and not self._grads_finite(norm):
+                optimizer.zero_grad(set_to_none=True)
+                self._skipped_steps[label] += 1
+                skipped = self._skipped_steps[label]
+                if self.rank == 0 and (skipped <= 10 or skipped % 50 == 0):
+                    value = norm.item() if isinstance(norm, torch.Tensor) else norm
+                    print(
+                        f"Skipping {label} step {self.global_step + 1}: "
+                        f"non-finite gradient norm ({value}) [total skipped: {skipped}]."
+                    )
+                return norm if log_grad_norm else None, False
+            if clip_norm > 0 and params:
+                if hasattr(torch.nn.utils, "clip_grads_with_norm_"):
+                    torch.nn.utils.clip_grads_with_norm_(
+                        params, clip_norm, norm, foreach=None
+                    )
+                else:
+                    torch.nn.utils.clip_grad_norm_(
+                        params, clip_norm, error_if_nonfinite=False, foreach=None
+                    )
         if before_step is not None:
             before_step()
-        self.scaler.step(optimizer)
-        if update_scaler:
-            self.scaler.update()
-        return norm
+        optimizer.step()
+        return norm if log_grad_norm else None, True
 
     def mel_loss(self, wave, y_hat, spec, ids_slice):
         config = self.config
@@ -1622,8 +1798,12 @@ class Trainer:
                             loss = loss * weights[i]
                         self.scaler.scale(loss).backward()
                     disc_losses.append(loss.detach())
-            grad_norm_d = self.finish_optimizer_step(
-                self.optim_d, self.net_d, log_grad_norms and last_d, update_scaler=not last_d
+            grad_norm_d, _ = self.finish_optimizer_step(
+                self.optim_d,
+                self.net_d,
+                log_grad_norms and last_d,
+                update_scaler=not last_d,
+                label="D",
             )
 
         self.optim_d.zero_grad(set_to_none=True)
@@ -1662,14 +1842,15 @@ class Trainer:
             if self.freeze_discriminator:
                 self.net_d.requires_grad_(True)
 
-        grad_norm_g = self.finish_optimizer_step(
+        grad_norm_g, g_stepped = self.finish_optimizer_step(
             self.optim_g,
             self.net_g,
             log_grad_norms,
             update_scaler=True,
             before_step=self.exporter.wait_for_staging if self.exporter else None,
+            label="G",
         )
-        if self.ema is not None:
+        if self.ema is not None and g_stepped:
             self.ema.update()
         self.global_step += 1
         if not self.args.benchmark:
@@ -1692,7 +1873,10 @@ class Trainer:
             loss_values = (totals[:-1] / totals[-1]).cpu().tolist()
             self.logged_losses = (loss_values[0], loss_values[1], loss_values[4])
             self.update_postfix()
-            gradient_values = torch.stack(grad_norms).float().cpu().tolist()
+            gradient_values = [
+                float(value.item()) if isinstance(value, torch.Tensor) else float(value)
+                for value in grad_norms
+            ]
             summarize(
                 writer=self.writer,
                 global_step=self.global_step,
@@ -1808,7 +1992,7 @@ class Trainer:
             save_checkpoint(
                 net,
                 optimizer,
-                self.config.train.learning_rate,
+                optimizer.param_groups[0]["initial_lr"],
                 epoch,
                 f"{path}.tmp",
                 self.scaler,

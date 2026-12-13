@@ -650,7 +650,7 @@ def rvc_train_tab():
         with gr.Row():
             batch_size = gr.Slider(
                 1,
-                64,
+                512,
                 4,
                 step=1,
                 label=i18n("Batch Size"),
@@ -763,7 +763,7 @@ def rvc_train_tab():
                 warmup_steps = gr.Slider(
                     0,
                     10000,
-                    0,
+                    200,
                     step=1,
                     label=i18n("Warmup Steps"),
                     info=i18n(
@@ -817,9 +817,39 @@ def rvc_train_tab():
                     interactive=True,
                 )
             with gr.Row():
+                learning_rate = gr.Number(
+                    value=0.0,
+                    minimum=0.0,
+                    label=i18n("Learning Rate Override"),
+                    info=i18n(
+                        "Starting learning rate for the generator (e.g. 0.0002). 0 uses the config default."
+                    ),
+                    interactive=True,
+                )
+                d_lr_ratio = gr.Slider(
+                    0.1,
+                    2.0,
+                    1.0,
+                    step=0.05,
+                    label=i18n("Discriminator LR Ratio"),
+                    info=i18n(
+                        "Discriminator learning rate relative to the generator. Lower values (e.g. 0.5) help prevent discriminator overpowering at large batch sizes."
+                    ),
+                    interactive=True,
+                )
+                grad_clip_norm = gr.Number(
+                    value=500.0,
+                    minimum=0.0,
+                    label=i18n("Gradient Clip Norm"),
+                    info=i18n(
+                        "Clips generator and discriminator global gradient norms to prevent spikes and NaN updates. 0 disables clipping."
+                    ),
+                    interactive=True,
+                )
+            with gr.Row():
                 grad_accum_steps = gr.Slider(
                     1,
-                    16,
+                    64,
                     1,
                     step=1,
                     label=i18n("Gradient Accumulation Steps"),
@@ -950,6 +980,9 @@ def rvc_train_tab():
                 schedule,
                 final_ratio,
                 reset,
+                lr_override,
+                d_ratio,
+                clip_norm,
                 grad_accum,
                 reduce_dtype,
                 compile_target,
@@ -978,6 +1011,9 @@ def rvc_train_tab():
                 pad_to_frames=padding,
                 ddp_autotune=tune_ddp,
                 nccl_diagnostics=diagnostics,
+                learning_rate=lr_override if lr_override and lr_override > 0 else None,
+                d_lr_ratio=None if d_ratio == 1.0 else d_ratio,
+                grad_clip_norm=clip_norm if clip_norm is not None else 500.0,
             )
             gr.Info(message)
             return training_ui_state(args[0])
@@ -1309,6 +1345,9 @@ def rvc_train_tab():
                     lr_schedule,
                     lr_final_ratio,
                     reset_optimizer,
+                    learning_rate,
+                    d_lr_ratio,
+                    grad_clip_norm,
                     grad_accum_steps,
                     ddp_reduce_dtype,
                     torch_compile,

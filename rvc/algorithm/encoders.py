@@ -198,8 +198,13 @@ class PosteriorEncoder(torch.nn.Module):
         stats = self.proj(x) * x_mask
         m, logs = torch.split(stats, self.out_channels, dim=1)
 
-        z = m + torch.randn_like(m) * torch.exp(logs)
-        z *= x_mask
+        with torch.autocast(x.device.type, enabled=False):
+            logs_clamped = logs.float().clamp(min=-10.0, max=6.0)
+            z = m.float() + torch.randn_like(m, dtype=torch.float32) * torch.exp(
+                logs_clamped
+            )
+        logs = logs_clamped.to(m.dtype) * x_mask
+        z = z.to(m.dtype) * x_mask
 
         return z, m, logs, x_mask
 

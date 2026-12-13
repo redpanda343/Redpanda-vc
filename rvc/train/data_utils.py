@@ -322,18 +322,81 @@ class DistributedBucketSampler(torch.utils.data.distributed.DistributedSampler):
                 buckets.pop(i)
                 self.boundaries.pop(i + 1)
 
-        self.bucket_batch_sizes = [
-            max(
-                1,
-                min(
-                    self.batch_size,
-                    self.max_frames // max(self.lengths[i] for i in bucket),
-                ),
+        def bucket_batch_size(bucket):
+            if not self.max_frames:
+                return self.batch_size
+            longest = max(self.lengths[idx] for idx in bucket)
+            return max(1, min(self.batch_size, self.max_frames // longest))
+
+        def bucket_batches(bucket):
+            total_bs = self.num_replicas * bucket_batch_size(bucket)
+            return (len(bucket) + total_bs - 1) // total_bs
+
+        # Merge buckets smaller than one global batch into adjacent buckets so
+        # large batch sizes do not tile a handful of clips dozens of times in a
+        # single step, while keeping at least 3 batches per epoch when possible.
+        min_batches = min(3, sum(bucket_batches(bucket) for bucket in buckets))
+        while len(buckets) > 1:
+            sparse = [
+                i
+                for i, bucket in enumerate(buckets)
+                if len(bucket) < self.num_replicas * bucket_batch_size(bucket)
+            ]
+            if not sparse:
+                break
+            sparse.sort(
+                key=lambda idx: len(buckets[idx])
+                / (self.num_replicas * bucket_batch_size(buckets[idx]))
             )
-            if self.max_frames
-            else self.batch_size
-            for bucket in buckets
-        ]
+            merged_any = False
+            for i in sparse:
+                candidates = []
+                if i + 1 < len(buckets):
+                    candidates.append(i + 1)
+                if i - 1 >= 0:
+                    candidates.append(i - 1)
+                # Prefer merging into another sparse neighbor, otherwise the next
+                # longer bucket so the larger bucket's max length does not grow.
+                candidates.sort(
+                    key=lambda j: (
+                        0
+                        if len(buckets[j]) < self.num_replicas * bucket_batch_size(buckets[j])
+                        else 1,
+                        0 if j > i else 1,
+                    )
+                )
+                for j in candidates:
+                    low, high = (i, j) if i < j else (j, i)
+                    merged = buckets[low] + buckets[high]
+                    new_total = (
+                        sum(
+                            bucket_batches(bucket)
+                            for idx, bucket in enumerate(buckets)
+                            if idx not in (low, high)
+                        )
+                        + bucket_batches(merged)
+                    )
+                    if new_total >= min_batches:
+                        buckets[low] = merged
+                        buckets.pop(high)
+                        self.boundaries.pop(high)
+                        merged_any = True
+                        break
+                if merged_any:
+                    break
+            if not merged_any:
+                break
+
+        self.bucket_batch_sizes = [bucket_batch_size(bucket) for bucket in buckets]
+        self.max_bucket_duplication = max(
+            (
+                (self.num_replicas * bs) / len(bucket)
+                if len(bucket) < self.num_replicas * bs
+                else 1.0
+                for bucket, bs in zip(buckets, self.bucket_batch_sizes)
+            ),
+            default=1.0,
+        )
         num_samples_per_bucket = []
         for i in range(len(buckets)):
             len_bucket = len(buckets[i])

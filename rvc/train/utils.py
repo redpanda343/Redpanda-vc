@@ -31,6 +31,68 @@ def replace_keys_in_dict(d, old_key_part, new_key_part):
     return updated_dict
 
 
+def _adapt_optimizer_state(optimizer_state, optimizer, model, reset_state=False):
+    """Prepare saved optimizer state, migrating legacy 1-group checkpoints into multi-group optimizers."""
+    overrides = {
+        key: optimizer.defaults[key]
+        for key in ("fused", "foreach")
+        if key in optimizer.defaults
+    }
+    saved_groups = optimizer_state["param_groups"]
+    current_groups = optimizer.param_groups
+    old_state = {} if reset_state else optimizer_state.get("state", {})
+
+    if len(saved_groups) == len(current_groups) and [
+        len(group["params"]) for group in saved_groups
+    ] == [len(group["params"]) for group in current_groups]:
+        adapted_groups = []
+        for group in saved_groups:
+            merged = dict(group, **overrides)
+            if "eps" in merged:
+                merged["eps"] = max(float(merged["eps"]), 1e-8)
+            adapted_groups.append(merged)
+        return dict(optimizer_state, state=old_state, param_groups=adapted_groups)
+
+    if len(saved_groups) == 1 and len(current_groups) > 1:
+        all_params = list(model.parameters())
+        saved_ids = saved_groups[0]["params"]
+        if len(saved_ids) == len(all_params):
+            param_to_old_id = {
+                id(param): old_id for param, old_id in zip(all_params, saved_ids)
+            }
+            if all(
+                id(param) in param_to_old_id
+                for group in current_groups
+                for param in group["params"]
+            ):
+                new_groups = []
+                new_state = {}
+                next_id = 0
+                for current_group in current_groups:
+                    group_ids = []
+                    for param in current_group["params"]:
+                        old_id = param_to_old_id[id(param)]
+                        group_ids.append(next_id)
+                        if old_id in old_state:
+                            new_state[next_id] = old_state[old_id]
+                        next_id += 1
+                    merged = dict(saved_groups[0], **overrides)
+                    merged["weight_decay"] = current_group.get(
+                        "weight_decay", merged.get("weight_decay", 0.0)
+                    )
+                    if "eps" in merged:
+                        merged["eps"] = max(float(merged["eps"]), 1e-8)
+                    merged["params"] = group_ids
+                    new_groups.append(merged)
+                return {"state": new_state, "param_groups": new_groups}
+
+    return dict(
+        optimizer_state,
+        state=old_state,
+        param_groups=[dict(group, **overrides) for group in saved_groups],
+    )
+
+
 def load_checkpoint(checkpoint_path, model, optimizer=None, load_opt=1, reset_state=False):
     """
     Load a checkpoint into a model and optionally the optimizer.
@@ -69,21 +131,12 @@ def load_checkpoint(checkpoint_path, model, optimizer=None, load_opt=1, reset_st
     target.load_state_dict(saved_state_dict)
 
     if optimizer and load_opt == 1:
-        optimizer_state = checkpoint_dict["optimizer"]
-        if reset_state:
-            optimizer_state = dict(optimizer_state, state={})
-        overrides = {
-            key: optimizer.defaults[key]
-            for key in ("fused", "foreach")
-            if key in optimizer.defaults
-        }
         optimizer.load_state_dict(
-            dict(
-                optimizer_state,
-                param_groups=[
-                    dict(group, **overrides)
-                    for group in optimizer_state["param_groups"]
-                ],
+            _adapt_optimizer_state(
+                checkpoint_dict["optimizer"],
+                optimizer,
+                target,
+                reset_state=reset_state,
             )
         )
 

@@ -288,6 +288,6 @@ class DiscriminatorR(torch.nn.Module):
                 return_complex=True,
             )
 
-            mag = torch.norm(torch.view_as_real(x), p=2, dim=-1)  # [B, F, TT]
+            mag = torch.sqrt(x.real.pow(2) + x.imag.pow(2) + 1e-6)  # [B, F, TT]
 
         return mag

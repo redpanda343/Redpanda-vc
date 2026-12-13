@@ -648,7 +648,7 @@ def _build_train_command(
     checkpointing: bool = False,
     save_every_steps: int = 1000,
     version: str = "v2",
-    warmup_steps: int = 0,
+    warmup_steps: int = 200,
     lr_decay_steps: int = 0,
     max_batch_seconds: float = 0.0,
     ema_decay: float = 0.999,
@@ -665,6 +665,9 @@ def _build_train_command(
     pad_to_frames: int = 0,
     ddp_autotune: bool = False,
     nccl_diagnostics: bool = False,
+    learning_rate: float = None,
+    d_lr_ratio: float = None,
+    grad_clip_norm: float = 500.0,
 ):
     if version not in {"v1", "v2"}:
         raise ValueError(f"Unsupported RVC version: {version}")
@@ -734,7 +737,13 @@ def _build_train_command(
         torch_compile,
         "--pad-to-frames",
         str(int(pad_to_frames)),
+        "--grad-clip-norm",
+        str(float(grad_clip_norm)),
     ]
+    if learning_rate is not None and float(learning_rate) > 0:
+        command += ["--learning-rate", str(float(learning_rate))]
+    if d_lr_ratio is not None:
+        command += ["--d-lr-ratio", str(float(d_lr_ratio))]
     if pg:
         command += ["--pretrained-g", pg]
     if pd:
@@ -779,7 +788,7 @@ def run_train_script(
     shutdown_check: bool = False,
     save_every_steps: int = 1000,
     version: str = "v2",
-    warmup_steps: int = 0,
+    warmup_steps: int = 200,
     lr_decay_steps: int = 0,
     max_batch_seconds: float = 0.0,
     ema_decay: float = 0.999,
@@ -796,6 +805,9 @@ def run_train_script(
     pad_to_frames: int = 0,
     ddp_autotune: bool = False,
     nccl_diagnostics: bool = False,
+    learning_rate: float = None,
+    d_lr_ratio: float = None,
+    grad_clip_norm: float = 500.0,
 ):
     command = _build_train_command(
         model_name,
@@ -833,6 +845,9 @@ def run_train_script(
         pad_to_frames=pad_to_frames,
         ddp_autotune=ddp_autotune,
         nccl_diagnostics=nccl_diagnostics,
+        learning_rate=learning_rate,
+        d_lr_ratio=d_lr_ratio,
+        grad_clip_norm=grad_clip_norm,
     )
     result = subprocess.run(command)
     if result.returncode != 0:
@@ -880,7 +895,7 @@ def start_train_script(
     save_every_steps: int = 1000,
     version: str = "v2",
     generate_index: bool = False,
-    warmup_steps: int = 0,
+    warmup_steps: int = 200,
     lr_decay_steps: int = 0,
     max_batch_seconds: float = 0.0,
     ema_decay: float = 0.999,
@@ -897,6 +912,9 @@ def start_train_script(
     pad_to_frames: int = 0,
     ddp_autotune: bool = False,
     nccl_diagnostics: bool = False,
+    learning_rate: float = None,
+    d_lr_ratio: float = None,
+    grad_clip_norm: float = 500.0,
 ):
     command = _build_train_command(
         model_name,
@@ -934,6 +952,9 @@ def start_train_script(
         pad_to_frames=pad_to_frames,
         ddp_autotune=ddp_autotune,
         nccl_diagnostics=nccl_diagnostics,
+        learning_rate=learning_rate,
+        d_lr_ratio=d_lr_ratio,
+        grad_clip_norm=grad_clip_norm,
     )
 
     on_success = None
@@ -1524,7 +1545,7 @@ def extract(**kwargs):
     help="RVC feature and model version.",
 )
 @click.option(
-    "--batch-size", type=click.IntRange(1, 50), default=8, help="Training clips per GPU."
+    "--batch-size", type=click.IntRange(min=1), default=8, help="Training clips per GPU."
 )
 @click.option("--gpu", type=str, default="0", help="Training GPU indices, e.g. 0 or 0-1.")
 @click.option(
@@ -1565,8 +1586,26 @@ def extract(**kwargs):
 @click.option(
     "--warmup-steps",
     type=click.IntRange(min=0),
-    default=0,
-    help="Ramp the learning rate up over this many steps.",
+    default=200,
+    help="Ramp the learning rate up linearly over this many steps (0 disables warmup).",
+)
+@click.option(
+    "--learning-rate",
+    type=click.FloatRange(min=0, min_open=True),
+    default=None,
+    help="Override the config's starting learning rate (e.g. 2e-4).",
+)
+@click.option(
+    "--d-lr-ratio",
+    type=click.FloatRange(min=0, min_open=True),
+    default=None,
+    help="Discriminator learning rate multiplier relative to the generator (default: 1.0).",
+)
+@click.option(
+    "--grad-clip-norm",
+    type=click.FloatRange(min=0),
+    default=500.0,
+    help="Clip generator and discriminator global gradient norms to this threshold (0 disables clipping).",
 )
 @click.option(
     "--lr-decay-steps",
@@ -1670,6 +1709,9 @@ def train(**kwargs):
         pad_to_frames=kwargs["pad_to_frames"],
         ddp_autotune=kwargs["ddp_autotune"],
         nccl_diagnostics=kwargs["nccl_diagnostics"],
+        learning_rate=kwargs["learning_rate"],
+        d_lr_ratio=kwargs["d_lr_ratio"],
+        grad_clip_norm=kwargs["grad_clip_norm"],
     )
     click.echo(result)
 

@@ -112,14 +112,15 @@ class MultiHeadAttention(torch.nn.Module):
             scores += self._attention_bias_proximal(t_s).to(scores.device, scores.dtype)
 
         if mask is not None:
-            scores = scores.masked_fill(mask == 0, -1e4)
+            mask_value = -1e9 if scores.dtype == torch.float32 else -1e4
+            scores = scores.masked_fill(mask == 0, mask_value)
             if self.block_length is not None:
                 block_mask = (
                     torch.ones_like(scores)
                     .triu(-self.block_length)
                     .tril(self.block_length)
                 )
-                scores = scores.masked_fill(block_mask == 0, -1e4)
+                scores = scores.masked_fill(block_mask == 0, mask_value)
 
         # Apply softmax and dropout
         p_attn = self.drop(torch.nn.functional.softmax(scores, dim=-1))

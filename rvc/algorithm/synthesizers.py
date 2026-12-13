@@ -224,7 +224,12 @@ class Synthesizer(torch.nn.Module):
         m_p, logs_p, x_mask = self.enc_p(
             phone, pitch, phone_lengths, flow_head if skip_head is not None else None
         )
-        z_p = (m_p + torch.exp(logs_p) * torch.randn_like(m_p) * 0.66666) * x_mask
+        z_p = (
+            m_p
+            + torch.exp(logs_p.clamp(min=-10.0, max=6.0))
+            * torch.randn_like(m_p)
+            * 0.66666
+        ) * x_mask
 
         z = self.flow(z_p, x_mask, g=g, reverse=True)
         if skip_head is not None and return_length is not None:
