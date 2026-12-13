@@ -4,7 +4,7 @@ from torch.nn.utils.parametrizations import weight_norm
 from typing import Optional
 
 from rvc.algorithm.residuals import LRELU_SLOPE, ResBlock
-from rvc.algorithm.commons import init_kaiming_weights, init_weights
+from rvc.algorithm.commons import init_kaiming_weights
 
 
 class HiFiGANGenerator(torch.nn.Module):
@@ -66,8 +66,8 @@ class HiFiGANGenerator(torch.nn.Module):
                 self.resblocks.append(ResBlock(ch, k, d))
 
         self.conv_post = torch.nn.Conv1d(ch, 1, 7, 1, padding=3, bias=False)
-        self.ups.apply(init_kaiming_weights)
-        self.conv_post.apply(init_weights)
+        for up in self.ups:
+            init_kaiming_weights(up, negative_slope=0.0, nonlinearity="linear")
 
         if gin_channels != 0:
             self.cond = torch.nn.Conv1d(gin_channels, upsample_initial_channel, 1)
