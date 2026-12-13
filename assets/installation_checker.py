@@ -1,8 +1,5 @@
-import sys
 import os
-
-now_dir = os.getcwd()
-sys.path.append(now_dir)
+from pathlib import Path
 
 
 class InstallationError(Exception):
@@ -11,28 +8,26 @@ class InstallationError(Exception):
         super().__init__(self.message)
 
 
-def check_installation():
+def check_installation(directory=None):
+    target_dir = os.getcwd() if directory is None else os.fspath(directory)
+    if os.name != "nt":
+        return
+
+    parts_lower = {part.lower() for part in Path(target_dir).parts}
+    if any("onedrive" in part for part in parts_lower):
+        raise InstallationError(
+            "Installation Error: The current working directory is located in OneDrive. "
+            "Please move Redpanda-VC to a local folder outside OneDrive."
+        )
+    if " " in target_dir:
+        raise InstallationError(
+            "Installation Error: The current working directory contains spaces. "
+            "Please move Redpanda-VC to a folder without spaces in its path."
+        )
     try:
-        system_drive = os.getenv("SystemDrive")
-        current_drive = os.path.splitdrive(now_dir)[0]
-        if current_drive.upper() != system_drive.upper():
-            raise InstallationError(
-                f"Installation Error: The current working directory is on drive {current_drive}, but the default system drive is {system_drive}. Please move Applio to the {system_drive} drive."
-            )
-    except:
-        pass
-    else:
-        if "OneDrive" in now_dir:
-            raise InstallationError(
-                "Installation Error: The current working directory is located in OneDrive. Please move Applio to a different folder."
-            )
-        elif " " in now_dir:
-            raise InstallationError(
-                "Installation Error: The current working directory contains spaces. Please move Applio to a folder without spaces in its path."
-            )
-        try:
-            now_dir.encode("ascii")
-        except UnicodeEncodeError:
-            raise InstallationError(
-                "Installation Error: The current working directory contains non-ASCII characters. Please move Applio to a folder with only ASCII characters in its path."
-            )
+        target_dir.encode("ascii")
+    except UnicodeEncodeError:
+        raise InstallationError(
+            "Installation Error: The current working directory contains non-ASCII characters. "
+            "Please move Redpanda-VC to a folder with only ASCII characters in its path."
+        )

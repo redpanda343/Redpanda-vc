@@ -24,7 +24,8 @@ setuptools<82
 torchaudio==2.11.0
 torchvision==0.29.1
 praat-parselmouth
-onnxruntime-gpu==1.30.0
+onnxruntime-gpu==1.30.0; sys_platform != "darwin"
+onnxruntime==1.30.0; sys_platform == "darwin"
 transformers==5.13.1
 huggingface_hub>=1.5.0,<2
 

@@ -8,7 +8,7 @@ if [ "$(id -u)" -eq 0 ]; then
     exit 1
 fi
 
-if [ ! -d env ]; then
+if [ ! -x env/bin/python ]; then
     echo "Please run './run-install.sh' first to set up the environment."
     exit 1
 fi

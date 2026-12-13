@@ -1,113 +1,110 @@
 @echo off
 setlocal enabledelayedexpansion
-title Applio Installer
+title Redpanda-VC Installer
 
-echo Welcome to the Applio Installer!
+echo Welcome to the Redpanda-VC Installer!
 echo.
 
+cd /d "%~dp0"
 set "INSTALL_DIR=%cd%"
-set "MINICONDA_DIR=%UserProfile%\Miniconda3"
 set "ENV_DIR=%INSTALL_DIR%\env"
-set "MINICONDA_URL=https://repo.anaconda.com/miniconda/Miniconda3-py312_25.11.1-1-Windows-x86_64.exe"
-set "CONDA_EXE=%MINICONDA_DIR%\Scripts\conda.exe"
+set "ENV_PYTHON=%ENV_DIR%\Scripts\python.exe"
+set "PYTHON_VERSION=3.13"
+set "TORCH_BACKEND=%UV_TORCH_BACKEND%"
+if "%TORCH_BACKEND%"=="" set "TORCH_BACKEND=auto"
 
-set "startTime=%TIME%"
-set "startHour=%TIME:~0,2%"
-set "startMin=%TIME:~3,2%"
-set "startSec=%TIME:~6,2%"
-set /a startHour=1%startHour% - 100
-set /a startMin=1%startMin% - 100
-set /a startSec=1%startSec% - 100
-set /a startTotal = startHour*3600 + startMin*60 + startSec
+for /f %%T in ('powershell -NoProfile -Command "[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()"') do set "startEpoch=%%T"
 
-call :cleanup
-call :install_miniconda
-call :create_conda_env
+call :install_uv
+if errorlevel 1 goto :fail
+
+call :create_venv
+if errorlevel 1 goto :fail
+
 call :install_dependencies
+if errorlevel 1 goto :fail
 
-set "endTime=%TIME%"
-set "endHour=%TIME:~0,2%"
-set "endMin=%TIME:~3,2%"
-set "endSec=%TIME:~6,2%"
-set /a endHour=1%endHour% - 100
-set /a endMin=1%endMin% - 100
-set /a endSec=1%endSec% - 100
-set /a endTotal = endHour*3600 + endMin*60 + endSec
-set /a elapsed = endTotal - startTotal
-if %elapsed% lss 0 set /a elapsed += 86400
-set /a hours = elapsed / 3600
-set /a minutes = (elapsed %% 3600) / 60
-set /a seconds = elapsed %% 60
+if defined startEpoch (
+    for /f %%E in ('powershell -NoProfile -Command "[Math]::Max(0, [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - %startEpoch%)"') do set "elapsed=%%E"
+)
+if defined elapsed (
+    set /a hours=elapsed / 3600
+    set /a minutes=(elapsed %% 3600) / 60
+    set /a seconds=elapsed %% 60
+    echo Installation time: !hours! hours, !minutes! minutes, !seconds! seconds.
+    echo.
+)
 
-echo Installation time: %hours% hours, %minutes% minutes, %seconds% seconds.
-echo.
-
-echo Applio has been installed successfully!
-echo To start Applio, please run 'run-applio.bat'.
+echo Redpanda-VC has been installed successfully!
+echo To start the WebUI, run 'run-applio.bat'.
 echo.
 pause
 exit /b 0
 
-:cleanup
-echo Cleaning up unnecessary files...
-for %%F in (Makefile Dockerfile docker-compose.yaml) do if exist "%%F" del "%%F"
-echo Cleanup complete.
-echo.
+:find_uv
+set "UV_BIN="
+for /f "delims=" %%I in ('where uv 2^>nul') do (
+    if not defined UV_BIN set "UV_BIN=%%I"
+)
+if not defined UV_BIN if exist "%UserProfile%\.local\bin\uv.exe" set "UV_BIN=%UserProfile%\.local\bin\uv.exe"
+if not defined UV_BIN if exist "%UserProfile%\.cargo\bin\uv.exe" set "UV_BIN=%UserProfile%\.cargo\bin\uv.exe"
 exit /b 0
 
-:install_miniconda
-if exist "%CONDA_EXE%" (
-    echo Miniconda already installed. Skipping installation.
+:install_uv
+call :find_uv
+if defined UV_BIN (
+    echo Using uv at "%UV_BIN%"
+    echo.
     exit /b 0
 )
 
-echo Miniconda not found. Starting download and installation...
-powershell -Command "& {Invoke-WebRequest -Uri '%MINICONDA_URL%' -OutFile 'miniconda.exe'}"
-if not exist "miniconda.exe" goto :download_error
+echo uv not found. Installing standalone uv...
+powershell -NoProfile -ExecutionPolicy ByPass -Command "$ProgressPreference = 'SilentlyContinue'; irm https://astral.sh/uv/install.ps1 | iex"
+if errorlevel 1 (
+    echo uv installation failed. Please check your internet connection and try again.
+    exit /b 1
+)
 
-start /wait "" miniconda.exe /InstallationType=JustMe /RegisterPython=0 /S /D=%MINICONDA_DIR%
-if errorlevel 1 goto :install_error
-
-del miniconda.exe
-echo Miniconda installation complete.
+call :find_uv
+if not defined UV_BIN (
+    echo uv was installed, but uv.exe could not be located.
+    exit /b 1
+)
+echo uv installation complete ("%UV_BIN%").
 echo.
 exit /b 0
 
-:create_conda_env
-echo Creating Conda environment...
-call "%MINICONDA_DIR%\_conda.exe" create --no-shortcuts -y -k --prefix "%ENV_DIR%" python=3.13
-if errorlevel 1 goto :error
-echo Conda environment created successfully.
-echo.
-
-if exist "%ENV_DIR%\python.exe" (
-    echo Installing uv package installer...
-    "%ENV_DIR%\python.exe" -m pip install uv
-    if errorlevel 1 goto :error
-    echo uv installation complete.
+:create_venv
+if exist "%ENV_PYTHON%" if exist "%ENV_DIR%\pyvenv.cfg" (
+    echo Existing virtual environment found at "%ENV_DIR%". Reusing it...
     echo.
+    exit /b 0
 )
+
+if exist "%ENV_DIR%" (
+    echo Replacing legacy or incomplete environment at "%ENV_DIR%"...
+    "%UV_BIN%" venv --python %PYTHON_VERSION% --clear "%ENV_DIR%"
+) else (
+    echo Creating Python %PYTHON_VERSION% virtual environment at "%ENV_DIR%"...
+    "%UV_BIN%" venv --python %PYTHON_VERSION% "%ENV_DIR%"
+)
+if errorlevel 1 exit /b 1
+echo Virtual environment ready.
+echo.
 exit /b 0
 
 :install_dependencies
-echo Installing dependencies...
-call "%MINICONDA_DIR%\condabin\conda.bat" activate "%ENV_DIR%" || goto :error
-uv pip install -r "%INSTALL_DIR%\requirements.txt" --extra-index-url https://download.pytorch.org/whl/cu130 --index-strategy unsafe-best-match || goto :error
-uv pip install --no-deps swift-f0==0.3.0 || goto :error
-call "%MINICONDA_DIR%\condabin\conda.bat" deactivate
+echo Installing dependencies (PyTorch backend: %TORCH_BACKEND%)...
+"%UV_BIN%" pip install --python "%ENV_PYTHON%" --torch-backend=%TORCH_BACKEND% -r "%INSTALL_DIR%\requirements.txt"
+if errorlevel 1 exit /b 1
+"%UV_BIN%" pip install --python "%ENV_PYTHON%" --no-deps swift-f0==0.3.0
+if errorlevel 1 exit /b 1
 echo Dependencies installation complete.
 echo.
 exit /b 0
 
-:download_error
-echo Download failed. Please check your internet connection and try again.
-goto :error
-
-:install_error
-echo Miniconda installation failed.
-goto :error
-
-:error
+:fail
+echo.
 echo An error occurred during installation. Please check the output above for details.
 pause
 exit /b 1
