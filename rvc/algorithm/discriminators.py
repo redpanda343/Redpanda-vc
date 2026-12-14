@@ -9,6 +9,13 @@ from rvc.algorithm.commons import get_padding
 from rvc.algorithm.residuals import LRELU_SLOPE
 
 
+def _remove_dc(x: torch.Tensor) -> torch.Tensor:
+    # Remove per-clip DC offset in FP32 so raw-waveform discriminators cannot
+    # exploit sub-audible DC drift during pauses or inject constant-DC gradient
+    # spikes into the generator's final biases.
+    return x - x.mean(dim=-1, keepdim=True, dtype=torch.float32).to(x.dtype)
+
+
 class MultiPeriodDiscriminator(torch.nn.Module):
     """
     Multi-period discriminator.
@@ -136,10 +143,7 @@ class DiscriminatorS(torch.nn.Module):
 
     def forward(self, x):
         fmap = []
-        # Remove per-clip DC offset so DiscriminatorS's long grouped kernels
-        # (15, 41x4) cannot exploit sub-audible DC drift between real and
-        # generated waveforms or send constant-DC gradient spikes into G's biases.
-        x = x - x.mean(dim=-1, keepdim=True, dtype=torch.float32).to(x.dtype)
+        x = _remove_dc(x)
         for conv in self.convs:
             x = self.lrelu(conv(x))
             fmap.append(x)
@@ -200,6 +204,7 @@ class DiscriminatorP(torch.nn.Module):
 
     def forward(self, x):
         fmap = []
+        x = _remove_dc(x)
         b, c, t = x.shape
         if t % self.period != 0:
             n_pad = self.period - (t % self.period)
