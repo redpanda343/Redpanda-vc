@@ -716,6 +716,14 @@ def rvc_train_tab():
                         value=False,
                         interactive=True,
                     )
+                    v3_discriminator = gr.Checkbox(
+                        label=i18n("V3 Discriminator"),
+                        info=i18n(
+                            "Use the v3 discriminator (DiscriminatorS + 5 period + 3 multi-resolution STFT discriminators) instead of the default version discriminator. If default pretrained D does not match v3, D starts from scratch."
+                        ),
+                        value=False,
+                        interactive=True,
+                    )
                 with gr.Column():
                     cleanup = gr.Checkbox(
                         label=i18n("Fresh Training"),
@@ -745,6 +753,14 @@ def rvc_train_tab():
                         label=i18n("Shutdown after finishing"),
                         info=i18n(
                             "Automatically shut down computer when training is finished."
+                        ),
+                        value=False,
+                        interactive=True,
+                    )
+                    multiscale_mel_loss = gr.Checkbox(
+                        label=i18n("Multi-Scale Mel Loss"),
+                        info=i18n(
+                            "Use multi-resolution mel spectrogram loss (windows 32 to 2048) instead of single-scale mel L1 loss."
                         ),
                         value=False,
                         interactive=True,
@@ -994,6 +1010,8 @@ def rvc_train_tab():
                 padding,
                 tune_ddp,
                 diagnostics,
+                use_v3_disc,
+                use_multiscale_mel,
             ) = args
             message = start_train_script(
                 *arguments,
@@ -1016,6 +1034,8 @@ def rvc_train_tab():
                 learning_rate=lr_override if lr_override and lr_override > 0 else None,
                 d_lr_ratio=None if d_ratio == 1.0 else d_ratio,
                 grad_clip_norm=clip_norm if clip_norm is not None else 500.0,
+                v3_discriminator=use_v3_disc,
+                multiscale_mel_loss=use_multiscale_mel,
             )
             gr.Info(message)
             return training_ui_state(args[0])
@@ -1183,17 +1203,25 @@ def rvc_train_tab():
 
             def toggle_vocoder(vocoder):
                 if vocoder == "HiFi-GAN":
-                    return {
-                        "choices": ["22000", "32000", "40000", "48000"],
-                        "__type__": "update",
-                        "value": "40000",
-                    }
+                    return (
+                        {
+                            "choices": ["22000", "32000", "40000", "48000"],
+                            "__type__": "update",
+                            "value": "40000",
+                        },
+                        gr.update(value=False),
+                        gr.update(value=False),
+                    )
                 else:
-                    return {
-                        "choices": ["22000", "24000", "32000"],
-                        "__type__": "update",
-                        "value": "32000",
-                    }
+                    return (
+                        {
+                            "choices": ["22000", "24000", "32000"],
+                            "__type__": "update",
+                            "value": "32000",
+                        },
+                        gr.update(value=True),
+                        gr.update(value=True),
+                    )
 
             def update_slider_visibility(noise_reduction):
                 return gr.update(visible=noise_reduction)
@@ -1267,7 +1295,7 @@ def rvc_train_tab():
             vocoder.change(
                 fn=toggle_vocoder,
                 inputs=[vocoder],
-                outputs=[sampling_rate],
+                outputs=[sampling_rate, v3_discriminator, multiscale_mel_loss],
             )
             refresh.click(
                 fn=refresh_models_and_datasets,
@@ -1359,6 +1387,8 @@ def rvc_train_tab():
                     pad_to_frames,
                     ddp_autotune,
                     nccl_diagnostics,
+                    v3_discriminator,
+                    multiscale_mel_loss,
                 ],
                 outputs=training_outputs,
             ).then(**wake_training_timer)

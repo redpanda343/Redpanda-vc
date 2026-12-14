@@ -668,6 +668,8 @@ def _build_train_command(
     learning_rate: float = None,
     d_lr_ratio: float = None,
     grad_clip_norm: float = 500.0,
+    v3_discriminator: bool = False,
+    multiscale_mel_loss: bool = False,
 ):
     if version not in {"v1", "v2"}:
         raise ValueError(f"Unsupported RVC version: {version}")
@@ -768,6 +770,8 @@ def _build_train_command(
         ("--cudnn-benchmark", cudnn_benchmark),
         ("--ddp-autotune", ddp_autotune),
         ("--nccl-diagnostics", nccl_diagnostics),
+        ("--v3-discriminator", v3_discriminator),
+        ("--multiscale-mel-loss", multiscale_mel_loss),
     ):
         if enabled:
             command.append(flag)
@@ -815,6 +819,8 @@ def run_train_script(
     learning_rate: float = None,
     d_lr_ratio: float = None,
     grad_clip_norm: float = 500.0,
+    v3_discriminator: bool = False,
+    multiscale_mel_loss: bool = False,
 ):
     command = _build_train_command(
         model_name,
@@ -855,6 +861,8 @@ def run_train_script(
         learning_rate=learning_rate,
         d_lr_ratio=d_lr_ratio,
         grad_clip_norm=grad_clip_norm,
+        v3_discriminator=v3_discriminator,
+        multiscale_mel_loss=multiscale_mel_loss,
     )
     result = subprocess.run(command)
     if result.returncode != 0:
@@ -922,6 +930,8 @@ def start_train_script(
     learning_rate: float = None,
     d_lr_ratio: float = None,
     grad_clip_norm: float = 500.0,
+    v3_discriminator: bool = False,
+    multiscale_mel_loss: bool = False,
 ):
     command = _build_train_command(
         model_name,
@@ -962,6 +972,8 @@ def start_train_script(
         learning_rate=learning_rate,
         d_lr_ratio=d_lr_ratio,
         grad_clip_norm=grad_clip_norm,
+        v3_discriminator=v3_discriminator,
+        multiscale_mel_loss=multiscale_mel_loss,
     )
 
     on_success = None
@@ -1678,6 +1690,18 @@ def extract(**kwargs):
 @click.option("--pad-to-frames", type=click.IntRange(0, 900), default=0, help="Frame padding multiple.")
 @click.option("--ddp-autotune", is_flag=True, help="Benchmark DDP bucket sizes before training.")
 @click.option("--nccl-diagnostics", is_flag=True, help="Show GPU topology and NCCL transport logs.")
+@click.option(
+    "--v3-discriminator",
+    is_flag=True,
+    default=False,
+    help="Use the v3 discriminator (DiscriminatorS + 5 period + 3 multi-resolution STFT discriminators).",
+)
+@click.option(
+    "--multiscale-mel-loss",
+    is_flag=True,
+    default=False,
+    help="Use multi-scale mel spectrogram loss instead of single-scale mel L1 loss.",
+)
 def train(**kwargs):
     """Train an RVC model."""
     result = run_train_script(
@@ -1719,6 +1743,8 @@ def train(**kwargs):
         learning_rate=kwargs["learning_rate"],
         d_lr_ratio=kwargs["d_lr_ratio"],
         grad_clip_norm=kwargs["grad_clip_norm"],
+        v3_discriminator=kwargs["v3_discriminator"],
+        multiscale_mel_loss=kwargs["multiscale_mel_loss"],
     )
     click.echo(result)
 

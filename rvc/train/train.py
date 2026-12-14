@@ -274,6 +274,16 @@ def parse_arguments(argv=None):
     )
     parser.add_argument("--vocoder", choices=VOCODERS, default="HiFi-GAN")
     parser.add_argument("--version", choices=("v1", "v2"), default="v2")
+    parser.add_argument(
+        "--v3-discriminator",
+        action="store_true",
+        help="Use the v3 discriminator (DiscriminatorS + 5 period + 3 multi-resolution STFT discriminators).",
+    )
+    parser.add_argument(
+        "--multiscale-mel-loss",
+        action="store_true",
+        help="Use multi-scale mel spectrogram loss instead of single-scale mel L1 loss.",
+    )
     parser.add_argument("--save-only-latest", action="store_true")
     parser.add_argument(
         "--save-every-weights",
@@ -393,8 +403,7 @@ def parse_arguments(argv=None):
     args.train_dtype = torch.float32
     args.export_dtype = torch.float32
     args.reduce_dtype = torch.float32
-    args.disc_version = "v3" if args.vocoder == "RefineGAN" else args.version
-    args.multiscale_mel_loss = args.vocoder == "RefineGAN"
+    args.disc_version = "v3" if args.v3_discriminator else args.version
     return args
 
 
@@ -682,6 +691,44 @@ def discriminator_s_uses_spectral_norm(checkpoint_path, default=False):
     return default
 
 
+def discriminator_checkpoint_version(checkpoint_path):
+    """Return 'v1', 'v2', or 'v3' for a discriminator checkpoint, or None if unrecognized."""
+    if not checkpoint_path or checkpoint_path in ("", "None"):
+        return None
+    try:
+        ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+        state = ckpt.get("model", ckpt) if isinstance(ckpt, dict) else None
+    except Exception:
+        return None
+    if not isinstance(state, dict):
+        return None
+    indices = set()
+    disc6_conv0_w = None
+    for key, val in state.items():
+        if not key.startswith("discriminators."):
+            continue
+        parts = key.split(".")
+        if len(parts) < 3 or not parts[1].isdigit():
+            continue
+        idx = int(parts[1])
+        indices.add(idx)
+        if (
+            idx == 6
+            and parts[2] == "convs"
+            and len(parts) >= 4
+            and parts[3] == "0"
+            and key.endswith((".weight", ".weight_v", ".parametrizations.weight.original1"))
+        ):
+            disc6_conv0_w = val
+    if disc6_conv0_w is not None and disc6_conv0_w.ndim == 4 and disc6_conv0_w.shape[-1] == 9:
+        return "v3"
+    if len(indices) == 7:
+        return "v1"
+    if len(indices) == 9:
+        return "v2"
+    return None
+
+
 def wrap_ddp(
     model,
     device,
@@ -762,6 +809,14 @@ def main():
         args.pretrained_g, args.pretrained_d = pretrained_selector(
             args.vocoder, args.sample_rate, args.version
         )
+        default_d_version = discriminator_checkpoint_version(args.pretrained_d)
+        if default_d_version is not None and default_d_version != args.disc_version:
+            print(
+                f"Skipping default pretrained discriminator {os.path.basename(args.pretrained_d)} "
+                f"({default_d_version}) because {args.disc_version} discriminator is selected; "
+                "initializing discriminator from scratch."
+            )
+            args.pretrained_d = ""
 
     if world_size > 1:
         os.environ["MASTER_ADDR"] = "127.0.0.1"
@@ -1101,6 +1156,10 @@ class Trainer:
             parts.append(f"{args.total_steps} total steps (~{epochs} epochs)")
             parts.append(f"saving every {args.save_every_steps} steps")
         options = []
+        if args.v3_discriminator:
+            options.append("v3 discriminator")
+        if args.multiscale_mel_loss:
+            options.append("multiscale mel loss")
         if args.torch_compile != "off":
             options.append(f"torch.compile {args.torch_compile}")
         if self.cuda_graphs:
@@ -1827,13 +1886,33 @@ class Trainer:
 
         def _capture_disc_sub_norms():
             disc = self.discriminator()
-            if hasattr(disc, "discriminators") and len(disc.discriminators) >= 2:
-                disc_sub_grad_norms["grad/norm_d_scale"] = commons.grad_norm(
-                    disc.discriminators[0].parameters()
-                )
-                disc_sub_grad_norms["grad/norm_d_period"] = commons.grad_norm(
-                    disc.discriminators[1:].parameters()
-                )
+            subs = getattr(disc, "discriminators", None)
+            if not subs:
+                return
+            scale_params = [
+                p
+                for sub in subs
+                if sub.__class__.__name__ == "DiscriminatorS"
+                for p in sub.parameters()
+            ]
+            period_params = [
+                p
+                for sub in subs
+                if sub.__class__.__name__ == "DiscriminatorP"
+                for p in sub.parameters()
+            ]
+            res_params = [
+                p
+                for sub in subs
+                if sub.__class__.__name__ == "DiscriminatorR"
+                for p in sub.parameters()
+            ]
+            if scale_params:
+                disc_sub_grad_norms["grad/norm_d_scale"] = commons.grad_norm(scale_params)
+            if period_params:
+                disc_sub_grad_norms["grad/norm_d_period"] = commons.grad_norm(period_params)
+            if res_params:
+                disc_sub_grad_norms["grad/norm_d_res"] = commons.grad_norm(res_params)
 
         for discriminator_step in range(d_step_per_g_step):
             last_d = discriminator_step + 1 == d_step_per_g_step
