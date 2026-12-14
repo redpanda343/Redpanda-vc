@@ -691,9 +691,16 @@ def _build_train_command(
         )
     pg, pd = "", ""
     if pretrained and custom_pretrained:
-        if g_pretrained_path is None or d_pretrained_path is None:
-            raise ValueError("Please provide the path to the pretrained G and D models.")
-        pg, pd = g_pretrained_path, d_pretrained_path
+        pg = "" if g_pretrained_path is None else str(g_pretrained_path).strip()
+        pd = "" if d_pretrained_path is None else str(d_pretrained_path).strip()
+        if pg == "None":
+            pg = ""
+        if pd == "None":
+            pd = ""
+        if not pg and not pd:
+            raise ValueError(
+                "Please provide the path to at least a custom pretrained G or D model."
+            )
 
     train_script_path = os.path.join("rvc", "train", "train.py")
     command = [

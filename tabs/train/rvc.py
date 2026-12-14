@@ -944,18 +944,20 @@ def rvc_train_tab():
                         g_pretrained_path = gr.Dropdown(
                             label=i18n("Custom Pretrained G"),
                             info=i18n(
-                                "Select the custom pretrained model for the generator."
+                                "Select the custom pretrained model for the generator, or leave empty to initialize a fresh generator."
                             ),
                             choices=sorted(pretraineds_list_g),
+                            value=None,
                             interactive=True,
                             allow_custom_value=True,
                         )
                         d_pretrained_path = gr.Dropdown(
                             label=i18n("Custom Pretrained D"),
                             info=i18n(
-                                "Select the custom pretrained model for the discriminator."
+                                "Select the custom pretrained model for the discriminator, or leave empty to initialize a fresh discriminator."
                             ),
                             choices=sorted(pretraineds_list_d),
+                            value=None,
                             interactive=True,
                             allow_custom_value=True,
                         )
