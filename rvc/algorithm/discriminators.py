@@ -84,10 +84,16 @@ class MultiPeriodDiscriminator(torch.nn.Module):
         # discriminator still releases gradients to DDP during backward.
         # Give each closure a distinct code object so the 7-9 sub-discriminators
         # do not share TorchDynamo's default recompile_limit (8).
+        # Leave DiscriminatorR eager: torch.stft(..., return_complex=True) triggers
+        # TorchInductor's complex-op fallback warning and runs slower than eager.
         compiled = []
         for index, d in enumerate(self.discriminators):
             def pair(y, y_hat, disc=d):
                 return self._run_sub_discriminator(disc, y, y_hat)
+
+            if isinstance(d, DiscriminatorR):
+                compiled.append(pair)
+                continue
 
             name = f"_compiled_sub_disc_{index}"
             pair.__name__ = name
