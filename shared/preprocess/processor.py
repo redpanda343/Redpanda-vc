@@ -4,19 +4,16 @@ import librosa
 import noisereduce as nr
 import numpy as np
 import soundfile as sf
-from scipy import signal
 
 from shared.preprocess.slicer import Slicer
 from shared.preprocess.rms_slicer import Slicer as AutomaticSlicer
 from shared.preprocess.audio import (
     _clean_audio_path,
-    iter_high_pass_audio,
     iter_resampled_audio_ffmpeg,
     load_audio_ffmpeg,
 )
 from shared.preprocess.constants import (
     ALPHA,
-    HIGH_PASS_CUTOFF,
     MAX_AMPLITUDE,
     MINIMUM_OUTPUT_AUDIO_SECONDS,
     OVERLAP,
@@ -69,9 +66,6 @@ class PreProcess:
         if version not in {"v1", "v2"}:
             raise ValueError(f"Unsupported RVC version: {version}")
         self.version = version
-        self.b_high, self.a_high = signal.butter(
-            N=5, Wn=HIGH_PASS_CUTOFF, btype="high", fs=self.sr
-        )
         self.exp_dir = exp_dir
         self.dataset_format = normalize_dataset_format(dataset_format)
         self.audio_write_workers = 1
@@ -268,7 +262,6 @@ class PreProcess:
             cuts,
             total_frames,
         )
-        blocks = iter_high_pass_audio(blocks, self.b_high, self.a_high)
         skipped_short = self.simple_cut_stream(
             blocks,
             sid,
@@ -351,7 +344,6 @@ class PreProcess:
         reduction_strength: float,
         normalization_mode: str,
     ):
-        audio = signal.lfilter(self.b_high, self.a_high, audio)
         if normalization_mode == "pre":
             audio = self._normalize_audio(audio)
         if noise_reduction and audio is not None and audio.size:

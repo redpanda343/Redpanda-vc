@@ -8,7 +8,6 @@ import numpy as np
 import soundfile as sf
 import torch
 import torchaudio
-from scipy import signal
 
 from shared.preprocess.constants import (
     AUTOMATIC_DECODE_BLOCK_SECONDS,
@@ -407,10 +406,3 @@ class SequentialAudioReader:
         if len(parts) == 1:
             return parts[0].copy()
         return np.concatenate(parts)
-
-
-def iter_high_pass_audio(blocks, b_high: np.ndarray, a_high: np.ndarray):
-    state = np.zeros(max(len(a_high), len(b_high)) - 1, dtype=np.float64)
-    for block in blocks:
-        filtered, state = signal.lfilter(b_high, a_high, block, zi=state)
-        yield filtered
