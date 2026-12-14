@@ -1,3 +1,5 @@
+from typing import Optional
+
 import torch
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
@@ -17,8 +19,14 @@ class MultiPeriodDiscriminator(torch.nn.Module):
     the input signal at different periods.
 
     Args:
-        use_spectral_norm (bool): Whether to use spectral normalization.
+        use_spectral_norm (bool): Whether to use spectral normalization on all sub-discriminators.
             Defaults to False.
+        checkpointing (bool): Whether to use gradient checkpointing.
+            Defaults to False.
+        version (str): Discriminator architecture version ("v1", "v2", or "v3").
+            Defaults to "v2".
+        scale_spectral_norm (bool, optional): Override normalization for DiscriminatorS only.
+            Defaults to None (uses use_spectral_norm).
     """
 
     def __init__(
@@ -26,6 +34,7 @@ class MultiPeriodDiscriminator(torch.nn.Module):
         use_spectral_norm: bool = False,
         checkpointing: bool = False,
         version: str = "v2",
+        scale_spectral_norm: Optional[bool] = None,
     ):
         super().__init__()
 
@@ -41,8 +50,11 @@ class MultiPeriodDiscriminator(torch.nn.Module):
 
         self.checkpointing = checkpointing
         self._compiled_pairs = None
+        use_scale_sn = (
+            use_spectral_norm if scale_spectral_norm is None else scale_spectral_norm
+        )
         self.discriminators = torch.nn.ModuleList(
-            [DiscriminatorS(use_spectral_norm=use_spectral_norm)]
+            [DiscriminatorS(use_spectral_norm=use_scale_sn)]
             + [DiscriminatorP(p, use_spectral_norm=use_spectral_norm) for p in periods]
             + [
                 DiscriminatorR(r, use_spectral_norm=use_spectral_norm)

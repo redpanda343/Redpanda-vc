@@ -616,7 +616,7 @@ def ddp_reduce_dtype(args, device_ids, capabilities=None):
 
 
 def build_optimizer_param_groups(model, weight_decay=DEFAULT_WEIGHT_DECAY):
-    """Exclude biases, 1D scale/norm tensors, embeddings, and weight_norm direction vectors from decay."""
+    """Exclude biases, 1D scale/norm tensors, embeddings, and scale-invariant norm base weights from decay."""
     no_decay_ids = {
         id(module.weight)
         for module in model.modules()
@@ -627,12 +627,22 @@ def build_optimizer_param_groups(model, weight_decay=DEFAULT_WEIGHT_DECAY):
         if not param.requires_grad:
             continue
         # Decoupled weight decay on scale-invariant weight_norm direction vectors
-        # (original1 / weight_v) shrinks ||v|| without shrinking ||W||, raising the
-        # effective LR (~1 / ||v||) and destabilizing high-LR training.
+        # (original1 / weight_v) and spectral_norm base weights
+        # (parametrizations.weight.original / weight_orig) shrinks ||w|| without
+        # shrinking the normalized kernel, raising the effective LR and
+        # destabilizing high-LR training.
         if (
             id(param) in no_decay_ids
             or param.ndim <= 1
-            or name.endswith((".bias", ".original1", ".weight_v"))
+            or name.endswith(
+                (
+                    ".bias",
+                    ".parametrizations.weight.original",
+                    ".original1",
+                    ".weight_v",
+                    ".weight_orig",
+                )
+            )
         ):
             no_decay.append(param)
         else:
@@ -643,6 +653,33 @@ def build_optimizer_param_groups(model, weight_decay=DEFAULT_WEIGHT_DECAY):
     if no_decay:
         groups.append({"params": no_decay, "weight_decay": 0.0})
     return groups
+
+
+def discriminator_s_uses_spectral_norm(checkpoint_path, default=True):
+    """Inspect a discriminator checkpoint to match DiscriminatorS's normalization; default True for fresh runs."""
+    if not checkpoint_path or checkpoint_path in ("", "None"):
+        return default
+    try:
+        ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+        state = ckpt.get("model", ckpt) if isinstance(ckpt, dict) else {}
+    except Exception:
+        return default
+    if any(
+        key.startswith("discriminators.0.")
+        and (
+            key.endswith((".parametrizations.weight.original", ".weight_orig"))
+            or key.endswith(("._u", "._v", ".weight_u", ".weight_v_sn"))
+        )
+        for key in state
+    ):
+        return True
+    if any(
+        key.startswith("discriminators.0.")
+        and key.endswith((".weight_g", ".weight_v", ".original0", ".original1"))
+        for key in state
+    ):
+        return False
+    return default
 
 
 def wrap_ddp(
@@ -914,7 +951,7 @@ class Trainer:
         last_g, last_d = None, None
         if not self.args.benchmark:
             last_g, last_d = latest_checkpoint_pair(self.args.experiment_dir)
-        self.build_models(last_g)
+        self.build_models(last_g, last_d)
         epoch, start_batch, extra = self.restore(last_g, last_d)
         for optimizer in (self.optim_g, self.optim_d):
             for group in optimizer.param_groups:
@@ -1187,7 +1224,7 @@ class Trainer:
                 prefetch_factor=max(2, 8 // self.world_size),
             )
 
-    def build_models(self, last_g):
+    def build_models(self, last_g, last_d=None):
         from rvc.algorithm.discriminators import MultiPeriodDiscriminator
         from rvc.algorithm.synthesizers import Synthesizer
 
@@ -1216,10 +1253,19 @@ class Trainer:
             checkpointing=args.checkpointing,
             randomized=randomized,
         ).to(self.device)
+        disc_source = last_d or args.pretrained_d
+        # Bound raw-waveform DiscriminatorS with spectral_norm for fresh runs
+        # (matching official HiFi-GAN) while preserving compatibility with
+        # existing weight_norm checkpoints and pretrained f0D models.
+        scale_spectral_norm = (
+            config.model.use_spectral_norm
+            or discriminator_s_uses_spectral_norm(disc_source, default=True)
+        )
         net_d = MultiPeriodDiscriminator(
             config.model.use_spectral_norm,
             checkpointing=args.checkpointing,
             version=args.disc_version,
+            scale_spectral_norm=scale_spectral_norm,
         ).to(self.device)
         if args.torch_compile != "off":
             if (

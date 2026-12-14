@@ -17,7 +17,7 @@
     "hop_length": 400,
     "win_length": 2048,
     "n_mel_channels": 125,
-    "mel_fmin": 0.0,
+    "mel_fmin": 50.0,
     "mel_fmax": null
   },
   "model": {
