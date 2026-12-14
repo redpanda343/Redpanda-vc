@@ -655,8 +655,8 @@ def build_optimizer_param_groups(model, weight_decay=DEFAULT_WEIGHT_DECAY):
     return groups
 
 
-def discriminator_s_uses_spectral_norm(checkpoint_path, default=True):
-    """Inspect a discriminator checkpoint to match DiscriminatorS's normalization; default True for fresh runs."""
+def discriminator_s_uses_spectral_norm(checkpoint_path, default=False):
+    """Inspect a discriminator checkpoint to match DiscriminatorS's normalization; default False (weight_norm) for fresh runs."""
     if not checkpoint_path or checkpoint_path in ("", "None"):
         return default
     try:
@@ -1254,12 +1254,13 @@ class Trainer:
             randomized=randomized,
         ).to(self.device)
         disc_source = last_d or args.pretrained_d
-        # Bound raw-waveform DiscriminatorS with spectral_norm for fresh runs
-        # (matching official HiFi-GAN) while preserving compatibility with
-        # existing weight_norm checkpoints and pretrained f0D models.
+        # Use weight_norm on DiscriminatorS for fresh runs: PyTorch's flat
+        # spectral_norm divides all 256 independent groups in convs.1..4 by one
+        # global singular value, causing winner-take-all DC-channel collapse.
+        # Still detect spectral_norm when resuming checkpoints that used it.
         scale_spectral_norm = (
             config.model.use_spectral_norm
-            or discriminator_s_uses_spectral_norm(disc_source, default=True)
+            or discriminator_s_uses_spectral_norm(disc_source, default=False)
         )
         net_d = MultiPeriodDiscriminator(
             config.model.use_spectral_norm,
@@ -1595,6 +1596,7 @@ class Trainer:
         log_grad_norm,
         update_scaler,
         before_step=None,
+        before_clip=None,
         label="model",
     ):
         norm = None
@@ -1605,6 +1607,8 @@ class Trainer:
         if scaler_enabled:
             if clip_norm > 0:
                 self.scaler.unscale_(optimizer)
+                if log_grad_norm and before_clip is not None:
+                    before_clip()
                 norm = torch.nn.utils.clip_grad_norm_(
                     net.parameters(),
                     clip_norm,
@@ -1613,6 +1617,8 @@ class Trainer:
                 )
             elif log_grad_norm:
                 self.scaler.unscale_(optimizer)
+                if before_clip is not None:
+                    before_clip()
                 norm = commons.grad_norm(net.parameters())
             if before_step is not None:
                 before_step()
@@ -1628,6 +1634,8 @@ class Trainer:
                 if params
                 else torch.tensor(0.0, device=self.device)
             )
+            if log_grad_norm and before_clip is not None:
+                before_clip()
             if check_finite and not self._grads_finite(norm):
                 optimizer.zero_grad(set_to_none=True)
                 self._skipped_steps[label] += 1
@@ -1815,6 +1823,18 @@ class Trainer:
         # this rank's RNGs so the extra forward doesn't advance training RNG.
         self.optim_g.zero_grad(set_to_none=True)
         single_output = None if accumulating else self.generator_forward(batches[0], self.net_g)
+        disc_sub_grad_norms = {}
+
+        def _capture_disc_sub_norms():
+            disc = self.discriminator()
+            if hasattr(disc, "discriminators") and len(disc.discriminators) >= 2:
+                disc_sub_grad_norms["grad/norm_d_scale"] = commons.grad_norm(
+                    disc.discriminators[0].parameters()
+                )
+                disc_sub_grad_norms["grad/norm_d_period"] = commons.grad_norm(
+                    disc.discriminators[1:].parameters()
+                )
+
         for discriminator_step in range(d_step_per_g_step):
             last_d = discriminator_step + 1 == d_step_per_g_step
             self.optim_d.zero_grad(set_to_none=True)
@@ -1849,6 +1869,7 @@ class Trainer:
                 self.net_d,
                 log_grad_norms and last_d,
                 update_scaler=not last_d,
+                before_clip=_capture_disc_sub_norms if (log_grad_norms and last_d) else None,
                 label="D",
             )
 
@@ -1900,9 +1921,65 @@ class Trainer:
             self.ema.update()
         self.global_step += 1
         if not self.args.benchmark:
-            self.record_losses(losses, (grad_norm_d, grad_norm_g))
+            self.record_losses(losses, (grad_norm_d, grad_norm_g), disc_sub_grad_norms)
 
-    def record_losses(self, losses, grad_norms):
+    @staticmethod
+    def _effective_conv_weight_2d(conv):
+        """Read a conv layer's effective weight reshaped to 2D without mutating spectral_norm state."""
+        plist = getattr(getattr(conv, "parametrizations", None), "weight", None)
+        if plist is not None:
+            if hasattr(plist, "original0") and hasattr(plist, "original1"):
+                g = plist.original0.detach().float()
+                v = plist.original1.detach().float()
+                v_flat = v.reshape(v.shape[0], -1)
+                v_norm = torch.linalg.vector_norm(v_flat, dim=1, keepdim=True).clamp(min=1e-12)
+                return v_flat * (g.reshape(v.shape[0], 1) / v_norm)
+            if hasattr(plist, "original"):
+                orig = plist.original.detach().float()
+                orig_2d = orig.reshape(orig.shape[0], -1)
+                if len(plist) > 0 and hasattr(plist[0], "_u") and hasattr(plist[0], "_v"):
+                    u = plist[0]._u.detach().float()
+                    v = plist[0]._v.detach().float()
+                    sigma = torch.dot(u, torch.mv(orig_2d, v)).abs().clamp(min=1e-12)
+                    return orig_2d / sigma
+                return orig_2d
+        w = conv.weight.detach().float()
+        return w.reshape(w.shape[0], -1)
+
+    @classmethod
+    @torch.no_grad()
+    def _discriminator_diagnostics(cls, disc):
+        """Track DiscriminatorP final-layer top singular value and effective rank without touching RNG."""
+        sv1_values = []
+        eff_rank_values = []
+        for sub in getattr(disc, "discriminators", ()):
+            if sub.__class__.__name__ != "DiscriminatorP" or not getattr(sub, "convs", None):
+                continue
+            w_2d = cls._effective_conv_weight_2d(sub.convs[-1])
+            row_sq = w_2d.pow(2).sum(dim=1)
+            frob2 = row_sq.sum()
+            # Deterministic power iteration seeded from the largest-norm row (zero RNG mutation).
+            v = w_2d[row_sq.argmax()]
+            v = v / v.norm().clamp(min=1e-12)
+            for _ in range(15):
+                u = torch.mv(w_2d, v)
+                u = u / u.norm().clamp(min=1e-12)
+                v = torch.mv(w_2d.t(), u)
+                v = v / v.norm().clamp(min=1e-12)
+            sv1 = torch.mv(w_2d, v).norm()
+            sv1_values.append(sv1)
+            eff_rank_values.append(frob2 / sv1.pow(2).clamp(min=1e-12))
+        if not sv1_values:
+            return {}
+        stats = torch.stack(
+            (torch.stack(sv1_values).max(), torch.stack(eff_rank_values).min())
+        ).cpu().tolist()
+        return {
+            "diag/disc_p_convs4_sv1": float(stats[0]),
+            "diag/disc_p_convs4_eff_rank": float(stats[1]),
+        }
+
+    def record_losses(self, losses, grad_norms, extra_grad_norms=None):
         if isinstance(losses, torch.Tensor):
             self.loss_sums.add_(losses.detach().float())
         else:
@@ -1923,26 +2000,41 @@ class Trainer:
                 float(value.item()) if isinstance(value, torch.Tensor) else float(value)
                 for value in grad_norms
             ]
+            scalars = {
+                "loss/g/total": loss_values[0],
+                "loss/d/adv": loss_values[1],
+                "learning_rate": self.optim_g.param_groups[0]["lr"],
+                "loss/g/adv": loss_values[2],
+                "loss/g/fm": loss_values[3],
+                "loss/g/mel": loss_values[4],
+                "loss/g/kl": loss_values[5],
+                "grad/norm_d": gradient_values[0],
+                "grad/norm_g": gradient_values[1],
+            }
+            if extra_grad_norms:
+                for key, value in extra_grad_norms.items():
+                    scalars[key] = (
+                        float(value.item()) if isinstance(value, torch.Tensor) else float(value)
+                    )
+            scalars.update(self._discriminator_diagnostics(self.discriminator()))
+            if self.last_batch is not None:
+                y_hat = self.last_batch[2]
+                scalars["diag/g_dc_abs"] = float(
+                    y_hat.float().mean(dim=-1).abs().mean().item()
+                )
             summarize(
                 writer=self.writer,
                 global_step=self.global_step,
-                scalars={
-                    "loss/g/total": loss_values[0],
-                    "loss/d/adv": loss_values[1],
-                    "learning_rate": self.optim_g.param_groups[0]["lr"],
-                    "loss/g/adv": loss_values[2],
-                    "loss/g/fm": loss_values[3],
-                    "loss/g/mel": loss_values[4],
-                    "loss/g/kl": loss_values[5],
-                    "grad/norm_d": gradient_values[0],
-                    "grad/norm_g": gradient_values[1],
-                },
+                scalars=scalars,
             )
         self.loss_sums.zero_()
         self.batch_count = 0
 
     def generator(self):
         return self.net_g.module if hasattr(self.net_g, "module") else self.net_g
+
+    def discriminator(self):
+        return self.net_d.module if hasattr(self.net_d, "module") else self.net_d
 
     def export_state_dict(self):
         return self.ema.weights if self.ema is not None else self.generator().state_dict()

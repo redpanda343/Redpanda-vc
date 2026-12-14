@@ -136,6 +136,10 @@ class DiscriminatorS(torch.nn.Module):
 
     def forward(self, x):
         fmap = []
+        # Remove per-clip DC offset so DiscriminatorS's long grouped kernels
+        # (15, 41x4) cannot exploit sub-audible DC drift between real and
+        # generated waveforms or send constant-DC gradient spikes into G's biases.
+        x = x - x.mean(dim=-1, keepdim=True, dtype=torch.float32).to(x.dtype)
         for conv in self.convs:
             x = self.lrelu(conv(x))
             fmap.append(x)
