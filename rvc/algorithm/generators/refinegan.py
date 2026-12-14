@@ -7,12 +7,7 @@ from torch.nn.utils.parametrizations import weight_norm
 from torch.nn.utils import remove_weight_norm
 from torch.utils.checkpoint import checkpoint
 
-from rvc.algorithm.commons import (
-    get_padding,
-    init_kaiming_weights,
-    init_weights,
-    leaky_relu,
-)
+from rvc.algorithm.commons import init_weights, get_padding, leaky_relu
 
 
 class ResBlock(nn.Module):
@@ -154,7 +149,7 @@ class ParallelResBlock(nn.Module):
             padding=3,
         )
 
-        init_kaiming_weights(self.input_conv, negative_slope=leaky_relu_slope)
+        self.input_conv.apply(init_weights)
 
         self.blocks = nn.ModuleList(
             [
@@ -217,7 +212,6 @@ class SineGenerator(nn.Module):
             nn.Linear(self.dim, 1, bias=False),
             nn.Tanh(),
         )
-        nn.init.constant_(self.merge[0].weight, 1.0 / self.dim)
 
     def _f02uv(self, f0):
         # generate uv signal
@@ -326,7 +320,6 @@ class RefineGANGenerator(nn.Module):
                 padding=3,
             )
         )
-        self.pre_conv.apply(init_weights)
 
         # (8,  16, 17280) = 4th upscale
         # (8,  32, 8640)  = 3rd upscale
@@ -347,9 +340,9 @@ class RefineGANGenerator(nn.Module):
             size = new_size
 
             new_channels = channels * 2
-            block = weight_norm(nn.Conv1d(channels, new_channels, 7, 1, padding=3))
-            init_kaiming_weights(block, negative_slope=leaky_relu_slope)
-            self.downsample_blocks.append(block)
+            self.downsample_blocks.append(
+                weight_norm(nn.Conv1d(channels, new_channels, 7, 1, padding=3))
+            )
             channels = new_channels
 
         # mel handling
@@ -365,7 +358,7 @@ class RefineGANGenerator(nn.Module):
             )
         )
 
-        init_kaiming_weights(self.mel_conv, negative_slope=0.0, nonlinearity="linear")
+        self.mel_conv.apply(init_weights)
 
         if gin_channels != 0:
             self.cond = nn.Conv1d(256, channels // 2, 1)

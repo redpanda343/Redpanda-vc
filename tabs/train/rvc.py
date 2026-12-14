@@ -854,7 +854,7 @@ def rvc_train_tab():
                     interactive=True,
                 )
                 grad_clip_norm = gr.Number(
-                    value=500.0,
+                    value=0.0,
                     minimum=0.0,
                     label=i18n("Gradient Clip Norm"),
                     info=i18n(
@@ -1033,7 +1033,7 @@ def rvc_train_tab():
                 nccl_diagnostics=diagnostics,
                 learning_rate=lr_override if lr_override and lr_override > 0 else None,
                 d_lr_ratio=None if d_ratio == 1.0 else d_ratio,
-                grad_clip_norm=clip_norm if clip_norm is not None else 500.0,
+                grad_clip_norm=clip_norm if clip_norm is not None else 0.0,
                 v3_discriminator=use_v3_disc,
                 multiscale_mel_loss=use_multiscale_mel,
             )

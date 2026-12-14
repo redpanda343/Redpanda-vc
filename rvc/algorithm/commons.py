@@ -1,29 +1,5 @@
-import math
 import torch
 from typing import Optional
-from torch.nn.utils import parametrize
-
-
-def _set_conv_weight(m, weight):
-    """Assign weight to a Conv module (including weight_norm) and zero its bias."""
-    with torch.no_grad():
-        if parametrize.is_parametrized(m, "weight"):
-            # Reassign through right_inverse so weight_g (original0) matches the
-            # target scale, while keeping ||weight_v|| >= 1.0 so small-fan layers
-            # do not amplify weight_v gradients by g / ||weight_v||.
-            m.weight = weight
-            plist = m.parametrizations.weight
-            if (
-                len(plist) == 1
-                and hasattr(plist, "original0")
-                and hasattr(plist, "original1")
-                and plist[0].__class__.__name__ == "_WeightNorm"
-            ):
-                plist.original1.div_(plist.original0.clamp(min=1e-12, max=1.0))
-        else:
-            m.weight.copy_(weight)
-        if m.bias is not None:
-            m.bias.zero_()
 
 
 def init_weights(m, mean=0.0, std=0.01):
@@ -37,22 +13,7 @@ def init_weights(m, mean=0.0, std=0.01):
     """
     classname = m.__class__.__name__
     if classname.find("Conv") != -1:
-        _set_conv_weight(m, torch.empty_like(m.weight).normal_(mean, std))
-
-
-def init_kaiming_weights(m, negative_slope=0.1, nonlinearity="leaky_relu"):
-    """Variance-preserving initialization for trunk Conv1d and ConvTranspose1d layers."""
-    if isinstance(m, torch.nn.ConvTranspose1d):
-        gain = torch.nn.init.calculate_gain(nonlinearity, negative_slope)
-        fan_in = (m.in_channels / m.groups) * (m.kernel_size[0] / m.stride[0])
-        weight = torch.empty_like(m.weight).normal_(0.0, gain / math.sqrt(fan_in))
-        _set_conv_weight(m, weight)
-    elif isinstance(m, torch.nn.Conv1d):
-        weight = torch.empty_like(m.weight)
-        torch.nn.init.kaiming_normal_(
-            weight, a=negative_slope, mode="fan_in", nonlinearity=nonlinearity
-        )
-        _set_conv_weight(m, weight)
+        m.weight.data.normal_(mean, std)
 
 
 class _LeakyReLU(torch.autograd.Function):

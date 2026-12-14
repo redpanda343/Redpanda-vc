@@ -667,7 +667,7 @@ def _build_train_command(
     nccl_diagnostics: bool = False,
     learning_rate: float = None,
     d_lr_ratio: float = None,
-    grad_clip_norm: float = 500.0,
+    grad_clip_norm: float = 0.0,
     v3_discriminator: bool = False,
     multiscale_mel_loss: bool = False,
 ):
@@ -818,7 +818,7 @@ def run_train_script(
     nccl_diagnostics: bool = False,
     learning_rate: float = None,
     d_lr_ratio: float = None,
-    grad_clip_norm: float = 500.0,
+    grad_clip_norm: float = 0.0,
     v3_discriminator: bool = False,
     multiscale_mel_loss: bool = False,
 ):
@@ -929,7 +929,7 @@ def start_train_script(
     nccl_diagnostics: bool = False,
     learning_rate: float = None,
     d_lr_ratio: float = None,
-    grad_clip_norm: float = 500.0,
+    grad_clip_norm: float = 0.0,
     v3_discriminator: bool = False,
     multiscale_mel_loss: bool = False,
 ):
@@ -1623,7 +1623,7 @@ def extract(**kwargs):
 @click.option(
     "--grad-clip-norm",
     type=click.FloatRange(min=0),
-    default=500.0,
+    default=0.0,
     help="Clip generator and discriminator global gradient norms to this threshold (0 disables clipping).",
 )
 @click.option(
