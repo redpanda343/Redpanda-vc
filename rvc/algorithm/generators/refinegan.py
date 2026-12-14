@@ -115,7 +115,7 @@ class AdaIN(nn.Module):
         self.activation = nn.LeakyReLU(leaky_relu_slope, inplace=True)
 
     def forward(self, x: torch.Tensor):
-        gaussian = torch.randn_like(x) * self.weight[None, :, None]
+        gaussian = torch.randn_like(x) * self.weight.to(x.dtype)[None, :, None]
 
         return self.activation(x + gaussian)
 
@@ -440,11 +440,11 @@ class RefineGANGenerator(nn.Module):
             x = F.leaky_relu(x, self.leaky_relu_slope, inplace=True)
 
             if self.training and self.checkpointing:
-                x = checkpoint(ups, x, use_reentrant=False)
+                x = checkpoint(ups, x, use_reentrant=False).to(down.dtype)
                 x = torch.cat([x, down], dim=1)
                 x = checkpoint(res, x, use_reentrant=False)
             else:
-                x = ups(x)
+                x = ups(x).to(down.dtype)
                 x = torch.cat([x, down], dim=1)
                 x = res(x)
 

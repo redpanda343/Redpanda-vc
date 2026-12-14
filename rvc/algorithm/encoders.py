@@ -204,9 +204,10 @@ class PosteriorEncoder(torch.nn.Module):
     def forward(
         self, x: torch.Tensor, x_lengths: torch.Tensor, g: Optional[torch.Tensor] = None
     ):
+        x = self.pre(x)
         x_mask = sequence_mask(x_lengths, x.size(2)).unsqueeze(1).to(x.dtype)
 
-        x = self.pre(x) * x_mask
+        x = x * x_mask
         x = self.enc(x, x_mask, g=g)
 
         stats = self.proj(x) * x_mask

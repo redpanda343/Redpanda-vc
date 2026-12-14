@@ -10,7 +10,7 @@ def feature_loss(fmap_r, fmap_g):
         fmap_g (list of torch.Tensor): List of generated feature maps.
     """
     return 2 * sum(
-        torch.mean(torch.abs(rl.float() - gl.float()))
+        torch.mean(torch.abs(rl - gl), dtype=torch.float32)
         for dr, dg in zip(fmap_r, fmap_g)
         for rl, gl in zip(dr, dg)
     )
@@ -53,66 +53,6 @@ def generator_loss(disc_outputs):
         loss += l
 
     return loss, gen_losses
-
-
-def discriminator_loss_scaled(disc_real, disc_fake, scale=1.0):
-    loss = 0
-    for i, (d_real, d_fake) in enumerate(zip(disc_real, disc_fake)):
-        real_loss = torch.mean((1 - d_real) ** 2)
-        fake_loss = torch.mean(d_fake**2)
-        _loss = real_loss + fake_loss
-        loss += _loss if i < len(disc_real) / 2 else scale * _loss
-    return loss, None, None
-
-
-def generator_loss_scaled(disc_outputs, scale=1.0):
-    loss = 0
-    for i, d_fake in enumerate(disc_outputs):
-        d_fake = d_fake.float()
-        _loss = torch.mean((1 - d_fake) ** 2)
-        loss += _loss if i < len(disc_outputs) / 2 else scale * _loss
-    return loss, None, None
-
-
-def discriminator_loss_scaled(disc_real, disc_fake, scale=1.0):
-    """
-    Compute the scaled discriminator loss for real and generated outputs.
-
-    Args:
-        disc_real (list of torch.Tensor): List of discriminator outputs for real samples.
-        disc_fake (list of torch.Tensor): List of discriminator outputs for generated samples.
-        scale (float, optional): Scaling factor applied to losses beyond the midpoint. Default is 1.0.
-    """
-    midpoint = len(disc_real) // 2
-    losses = []
-    for i, (d_real, d_fake) in enumerate(zip(disc_real, disc_fake)):
-        real_loss = (1 - d_real).pow(2).mean()
-        fake_loss = d_fake.pow(2).mean()
-        total_loss = real_loss + fake_loss
-        if i >= midpoint:
-            total_loss *= scale
-        losses.append(total_loss)
-    loss = sum(losses)
-    return loss, None, None
-
-
-def generator_loss_scaled(disc_outputs, scale=1.0):
-    """
-    Compute the scaled generator loss based on discriminator outputs.
-
-    Args:
-        disc_outputs (list of torch.Tensor): List of discriminator outputs for generated samples.
-        scale (float, optional): Scaling factor applied to losses beyond the midpoint. Default is 1.0.
-    """
-    midpoint = len(disc_outputs) // 2
-    losses = []
-    for i, d_fake in enumerate(disc_outputs):
-        loss_value = (1 - d_fake).pow(2).mean()
-        if i >= midpoint:
-            loss_value *= scale
-        losses.append(loss_value)
-    loss = sum(losses)
-    return loss, None, None
 
 
 def kl_loss(z_p, logs_q, m_p, logs_p, z_mask, frame_count=None):

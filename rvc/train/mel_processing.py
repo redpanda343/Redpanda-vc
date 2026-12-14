@@ -125,8 +125,8 @@ class MultiScaleMelSpectrogramLoss(torch.nn.Module):
         self.loss_fn = loss_fn
         self.log_base = torch.log(torch.tensor(10.0))
         self.stft_params: list[tuple] = []
-        self.hann_window: dict[int, torch.Tensor] = {}
-        self.mel_banks: dict[int, torch.Tensor] = {}
+        self.hann_window: dict[tuple, torch.Tensor] = {}
+        self.mel_banks: dict[tuple, torch.Tensor] = {}
 
         self.stft_params = [(mel, win) for mel, win in zip(n_mels, window_lengths)]
 
@@ -136,13 +136,13 @@ class MultiScaleMelSpectrogramLoss(torch.nn.Module):
         n_mels: int,
         window_length: int,
     ):
-        # IDs for caching
-        dtype_device = str(wav.dtype) + "_" + str(wav.device)
-        win_dtype_device = str(window_length) + "_" + dtype_device
-        mel_dtype_device = str(n_mels) + "_" + dtype_device
+        # Always compute STFT and mel projection in FP32, so cache keys do not
+        # depend on wav.dtype (avoids duplicating FP32 buffers for real vs fake).
+        win_key = (window_length, wav.device)
+        mel_key = (n_mels, window_length, wav.device)
         # caching hann window
-        if win_dtype_device not in self.hann_window:
-            self.hann_window[win_dtype_device] = torch.hann_window(
+        if win_key not in self.hann_window:
+            self.hann_window[win_key] = torch.hann_window(
                 window_length, device=wav.device, dtype=torch.float32
             )
 
@@ -152,15 +152,15 @@ class MultiScaleMelSpectrogramLoss(torch.nn.Module):
             wav.float(),
             n_fft=window_length,
             hop_length=window_length // 4,
-            window=self.hann_window[win_dtype_device],
+            window=self.hann_window[win_key],
             return_complex=True,
         )  # -> torch (B, window_length // 2 + 1, (T - window_length)/hop_length + 1)
 
         magnitude = torch.sqrt(stft.real.pow(2) + stft.imag.pow(2) + 1e-6)
 
         # caching mel filter
-        if mel_dtype_device not in self.mel_banks:
-            self.mel_banks[mel_dtype_device] = torch.from_numpy(
+        if mel_key not in self.mel_banks:
+            self.mel_banks[mel_key] = torch.from_numpy(
                 librosa_mel_fn(
                     sr=self.sample_rate,
                     n_mels=n_mels,
@@ -171,7 +171,7 @@ class MultiScaleMelSpectrogramLoss(torch.nn.Module):
             ).to(device=wav.device, dtype=torch.float32)
 
         mel_spectrogram = torch.matmul(
-            self.mel_banks[mel_dtype_device], magnitude
+            self.mel_banks[mel_key], magnitude
         )  # torch(B, n_mels, stft.frames)
         return mel_spectrogram
 
