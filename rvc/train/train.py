@@ -2,6 +2,28 @@ import os
 import sys
 
 os.environ["USE_LIBUV"] = "0" if sys.platform == "win32" else "1"
+now_dir = os.getcwd()
+if now_dir not in sys.path:
+    sys.path.append(now_dir)
+
+from shared.tpu import (
+    DEFAULT_TPU_PAD_TO_FRAMES,
+    INSTALL_HINT as TPU_INSTALL_HINT,
+    autocast_context,
+    bf16_supported as tpu_bf16_supported,
+    device as tpu_device,
+    disable_child_autoload as disable_tpu_child_autoload,
+    distributed_backend as tpu_distributed_backend,
+    fork_rng_devices,
+    get_rng_state as get_tpu_rng_state,
+    require_tpu,
+    set_rng_state as set_tpu_rng_state,
+    sync as tpu_sync,
+    torchrun_active,
+    tpu_available,
+    tpu_mode,
+)
+
 import argparse
 import faulthandler
 import glob
@@ -20,9 +42,6 @@ import torch.multiprocessing as mp
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader
 from tqdm import tqdm
-
-now_dir = os.getcwd()
-sys.path.append(os.path.join(now_dir))
 
 from rvc.train.losses import discriminator_loss, feature_loss, generator_loss, kl_loss
 from rvc.train.performance import (
@@ -121,15 +140,15 @@ class AsyncInferenceExporter:
 
     @staticmethod
     def _stage_synchronous(state_dict, export_dtype):
-        return {
-            key: value.detach().to(
-                device="cpu",
-                dtype=export_dtype if value.is_floating_point() else value.dtype,
-                copy=True,
-            )
-            for key, value in state_dict.items()
-            if "enc_q" not in key
-        }
+        staged = {}
+        for key, value in state_dict.items():
+            if "enc_q" in key:
+                continue
+            cpu_val = value.detach().to(device="cpu", copy=True)
+            if cpu_val.is_floating_point() and cpu_val.dtype != export_dtype:
+                cpu_val = cpu_val.to(dtype=export_dtype)
+            staged[key] = cpu_val
+        return staged
 
     def submit(self, state_dict, export_dtype, **export_args):
         self.wait_for_completion()
@@ -198,6 +217,9 @@ class GeneratorEMA:
         float_keys = [key for key, value in live.items() if value.is_floating_point()]
         self.live_floats = [live[key] for key in float_keys]
         self.ema_floats = [self.weights[key] for key in float_keys]
+        self.use_foreach = not (
+            self.ema_floats and self.ema_floats[0].device.type == "tpu"
+        )
         self.copied = [
             (self.weights[key], value)
             for key, value in live.items()
@@ -209,7 +231,12 @@ class GeneratorEMA:
         self.updates += 1
         beta = self.decay
         decay = beta * (1 - beta ** (self.updates - 1)) / (1 - beta**self.updates)
-        torch._foreach_lerp_(self.ema_floats, self.live_floats, 1 - decay)
+        weight = 1 - decay
+        if self.use_foreach:
+            torch._foreach_lerp_(self.ema_floats, self.live_floats, weight)
+        else:
+            for ema_tensor, live_tensor in zip(self.ema_floats, self.live_floats):
+                ema_tensor.lerp_(live_tensor, weight)
         for target, value in self.copied:
             target.copy_(value)
 
@@ -237,7 +264,11 @@ def parse_arguments(argv=None):
         help="Save the G and D checkpoints every this many steps. The last step always saves them.",
     )
     parser.add_argument("--batch-size", type=int, default=4, help="Clips per GPU per step.")
-    parser.add_argument("--gpus", default="0", help="CUDA device indices joined by -, such as 0-1.")
+    parser.add_argument(
+        "--gpus",
+        default="0",
+        help="Training device(s): CUDA indices joined by - (e.g. 0 or 0-1), 'tpu', 'tpu:0', 'cpu', or '-'.",
+    )
     parser.add_argument(
         "--ddp-reduce-dtype",
         choices=("auto", "fp32", "bf16", "fp16"),
@@ -361,10 +392,15 @@ def parse_arguments(argv=None):
     if args.benchmark and args.cleanup:
         parser.error("--benchmark cannot be combined with --cleanup.")
     try:
-        args.gpu_ids = parse_gpu_ids(args.gpus)
+        args.device_spec_type, args.gpu_ids = parse_training_device_spec(args.gpus)
     except ValueError as error:
         parser.error(str(error))
-    if args.benchmark and len(args.gpu_ids) > 1 and not torch.cuda.is_available():
+    if (
+        args.benchmark
+        and args.device_spec_type == "cuda_or_auto"
+        and len(args.gpu_ids) > 1
+        and not torch.cuda.is_available()
+    ):
         parser.error("A multi-GPU benchmark requires CUDA.")
     if args.save_every_steps is None:
         if not args.benchmark:
@@ -452,6 +488,70 @@ def parse_gpu_ids(gpus):
     return device_ids
 
 
+def parse_training_device_spec(gpus):
+    raw = str(gpus).strip()
+    lower = raw.lower()
+    if lower in ("", "-"):
+        return "auto", [0]
+    if lower == "cpu":
+        return "cpu", [0]
+    if lower == "tpu":
+        return "tpu", [None]
+    if lower.startswith("tpu:"):
+        parts = [item.strip() for item in lower.split("-")]
+        if len(parts) > 1:
+            raise ValueError(
+                "Multi-chip TPU training uses torchrun with `python -m torch.tpu.distributed` and `--gpus tpu`."
+            )
+        suffix = parts[0].split(":", 1)[1].strip()
+        try:
+            index = int(suffix)
+        except ValueError as error:
+            raise ValueError(
+                "--gpus TPU syntax must be 'tpu' or 'tpu:<non-negative-index>'."
+            ) from error
+        if index < 0:
+            raise ValueError(
+                "--gpus TPU index must be a non-negative integer."
+            )
+        return "tpu", [index]
+    return "cuda_or_auto", parse_gpu_ids(raw)
+
+
+def resolve_training_devices(gpus):
+    spec_type, spec_ids = parse_training_device_spec(gpus)
+    if spec_type == "cpu":
+        return "cpu", [0]
+    if spec_type == "tpu":
+        if not tpu_available():
+            raise RuntimeError(
+                f"TPU was requested for training, but no TorchTPU device is available.\n{TPU_INSTALL_HINT}"
+            )
+        return "tpu", list(spec_ids)
+    if spec_type == "auto":
+        if torch.cuda.is_available():
+            return "cuda", [0]
+        if tpu_available():
+            return "tpu", [None]
+        if torch.backends.mps.is_available():
+            return "mps", [0]
+        return "cpu", [0]
+    if torch.cuda.is_available():
+        device_count = torch.cuda.device_count()
+        if any(index >= device_count for index in spec_ids):
+            raise ValueError("--gpus must list distinct, available CUDA devices.")
+        return "cuda", list(spec_ids)
+    if tpu_available():
+        if len(spec_ids) > 1:
+            raise ValueError(
+                "Multi-chip TPU training uses torchrun with `python -m torch.tpu.distributed` and `--gpus tpu`."
+            )
+        return "tpu", [None]
+    if torch.backends.mps.is_available():
+        return "mps", [0]
+    return "cpu", [0]
+
+
 def configured_precision():
     try:
         with open(
@@ -462,7 +562,16 @@ def configured_precision():
         return "fp32"
 
 
-def resolve_train_dtype(precision, cuda_available, bf16_supported, device_names=()):
+def resolve_train_dtype(
+    precision, cuda_available, bf16_supported, device_names=(), device_type=None
+):
+    if device_type == "tpu":
+        if precision in ("bf16", "fp16") and bf16_supported:
+            train_dtype = torch.bfloat16
+        else:
+            train_dtype = torch.float32
+        export_dtype = torch.float32 if train_dtype == torch.float32 else torch.float16
+        return train_dtype, export_dtype, []
     if precision == "bf16" and cuda_available and bf16_supported:
         train_dtype = torch.bfloat16
     elif precision == "fp16" and cuda_available:
@@ -593,12 +702,20 @@ def make_compress_hook(dtype):
     return hook
 
 
-def ddp_reduce_dtype(args, device_ids, capabilities=None):
+def ddp_reduce_dtype(args, device_ids, capabilities=None, device_type="cuda"):
     # Decide identically on every rank so all ranks execute matching collectives,
     # even when the selected GPUs have different compute capabilities.
     if len(device_ids) == 1 or args.ddp_reduce_dtype == "fp32":
         return torch.float32
     if args.ddp_reduce_dtype == "auto" and args.train_dtype == torch.float32:
+        return torch.float32
+    if device_type == "tpu":
+        if args.ddp_reduce_dtype == "fp16":
+            raise ValueError(
+                "FP16 gradient communication is not supported on TPU; use auto, bf16, or fp32."
+            )
+        if args.ddp_reduce_dtype == "bf16" or args.train_dtype == torch.bfloat16:
+            return torch.bfloat16
         return torch.float32
     nccl_ready = sys.platform != "win32" and dist.is_nccl_available()
     if args.ddp_reduce_dtype == "fp16":
@@ -741,7 +858,7 @@ def wrap_ddp(
     if device.type == "cuda":
         options["device_ids"] = [device.index]
     model = DDP(model, **options)
-    if device.type == "cuda" and dist.get_backend() == "gloo":
+    if device.type in ("cuda", "tpu") and dist.get_backend() == "gloo":
         model.register_comm_hook(None, cpu_allreduce_hook)
     elif reduce_dtype in (torch.bfloat16, torch.float16):
         model.register_comm_hook(None, make_compress_hook(reduce_dtype))
@@ -771,23 +888,15 @@ def main():
     config = load_experiment_config(args)
     check_dataset_sample_rate(args, config)
 
-    if torch.cuda.is_available():
-        device_type = "cuda"
-        device_ids = list(args.gpu_ids)
-        device_count = torch.cuda.device_count()
-        if any(index >= device_count for index in device_ids):
-            raise ValueError("--gpus must list distinct, available CUDA devices.")
-    elif torch.backends.mps.is_available():
-        device_type = "mps"
-        device_ids = [0]
-    else:
-        device_type = "cpu"
-        device_ids = [0]
-
+    device_type, device_ids = resolve_training_devices(args.gpus)
+    use_torchrun = device_type == "tpu" and torchrun_active()
     linux_cuda = sys.platform.startswith("linux") and device_type == "cuda"
-    if args.torch_compile != "off" and not linux_cuda:
-        raise ValueError("Selective torch.compile requires Linux CUDA training.")
-    world_size = len(device_ids)
+    linux_tpu = sys.platform.startswith("linux") and device_type == "tpu"
+    if args.torch_compile != "off" and not (linux_cuda or linux_tpu):
+        raise ValueError("Selective torch.compile requires Linux CUDA or Linux TPU training.")
+    if args.cuda_graphs and not linux_cuda:
+        raise ValueError("--cuda-graphs requires Linux CUDA training.")
+    world_size = int(os.environ["WORLD_SIZE"]) if use_torchrun else len(device_ids)
     if args.ddp_autotune or args.nccl_diagnostics:
         if not (linux_cuda and world_size > 1 and dist.is_nccl_available()):
             raise ValueError("DDP autotuning and NCCL diagnostics require multiple Linux CUDA GPUs with NCCL.")
@@ -804,12 +913,27 @@ def main():
         )
         default_d_version = discriminator_checkpoint_version(args.pretrained_d)
         if default_d_version is not None and default_d_version != args.disc_version:
-            print(
-                f"Skipping default pretrained discriminator {os.path.basename(args.pretrained_d)} "
-                f"({default_d_version}) because {args.disc_version} discriminator is selected; "
-                "initializing discriminator from scratch."
-            )
+            if not use_torchrun or int(os.environ.get("RANK", "0")) == 0:
+                print(
+                    f"Skipping default pretrained discriminator {os.path.basename(args.pretrained_d)} "
+                    f"({default_d_version}) because {args.disc_version} discriminator is selected; "
+                    "initializing discriminator from scratch."
+                )
             args.pretrained_d = ""
+
+    if use_torchrun:
+        rank = int(os.environ["RANK"])
+        tpu_ids = [None] * world_size
+        run(
+            rank,
+            world_size,
+            args,
+            config,
+            device_type,
+            tpu_ids,
+            cleanup_on_rank0=args.cleanup,
+        )
+        return
 
     if world_size > 1:
         os.environ["MASTER_ADDR"] = "127.0.0.1"
@@ -846,6 +970,25 @@ def launch_workers(args, config, device_type, device_ids):
 
 
 def resolve_worker_precision(rank, world_size, args, device_type, device_ids):
+    if device_type == "tpu":
+        bf16_ok = tpu_bf16_supported()
+        args.train_dtype, args.export_dtype, _ = resolve_train_dtype(
+            args.configured_precision,
+            cuda_available=False,
+            bf16_supported=bf16_ok,
+            device_type="tpu",
+        )
+        if args.configured_precision == "fp16" and rank == 0:
+            if args.train_dtype == torch.bfloat16:
+                print(
+                    "FP16 is not native on TPU; training with BF16 mixed precision."
+                )
+            else:
+                print("FP16 is not supported on TPU; training in FP32.")
+        args.reduce_dtype = ddp_reduce_dtype(
+            args, device_ids, device_type="tpu"
+        )
+        return
     if device_type != "cuda":
         args.train_dtype = torch.float32
         args.export_dtype = torch.float32
@@ -885,10 +1028,23 @@ def resolve_worker_precision(rank, world_size, args, device_type, device_ids):
     args.reduce_dtype = ddp_reduce_dtype(args, device_ids, capabilities=capabilities)
 
 
-def run(rank, world_size, args, config, device_type, device_ids, score=None):
+def run(
+    rank,
+    world_size,
+    args,
+    config,
+    device_type,
+    device_ids,
+    score=None,
+    cleanup_on_rank0=False,
+):
     faulthandler.enable()
     if world_size > 1:
-        threads = 1 if device_type == "cuda" else max(1, available_cpu_count() // world_size)
+        threads = (
+            1
+            if device_type in ("cuda", "tpu")
+            else max(1, available_cpu_count() // world_size)
+        )
         torch.set_num_threads(threads)
     device_id = device_ids[rank]
     if device_type == "cuda":
@@ -897,10 +1053,20 @@ def run(rank, world_size, args, config, device_type, device_ids, score=None):
         configure_cuda(args)
         # Probe ZLUDA only on the assigned GPU, never in DataLoader workers.
         import shared.zluda
+    elif device_type == "tpu":
+        require_tpu()
+        device = tpu_device(device_id)
+        # Prevent spawned CPU DataLoader workers from loading TorchTPU/PJRT.
+        disable_tpu_child_autoload()
     else:
         device = torch.device(device_type)
     if world_size > 1:
-        backend = "gloo" if sys.platform == "win32" or device_type != "cuda" else "nccl"
+        if device_type == "tpu":
+            backend = tpu_distributed_backend()
+        elif sys.platform == "win32" or device_type != "cuda":
+            backend = "gloo"
+        else:
+            backend = "nccl"
         pg_kwargs = {}
         if (
             backend == "nccl"
@@ -916,6 +1082,11 @@ def run(rank, world_size, args, config, device_type, device_ids, score=None):
             **pg_kwargs,
         )
     try:
+        if cleanup_on_rank0:
+            if rank == 0:
+                remove_previous_attempt(args.experiment_dir)
+            if world_size > 1:
+                dist.barrier()
         resolve_worker_precision(rank, world_size, args, device_type, device_ids)
         torch.manual_seed(config.train.seed + rank)
         rate = Trainer(rank, world_size, args, config, device).fit()
@@ -937,13 +1108,16 @@ class Trainer:
         self.log_interval = int(config.train.log_interval)
         if self.log_interval < 1:
             raise ValueError("train.log_interval must be at least 1")
-        self.use_amp = device.type == "cuda" and args.train_dtype in (
+        self.use_amp = device.type in ("cuda", "tpu") and args.train_dtype in (
             torch.bfloat16,
             torch.float16,
         )
         self.cache_in_gpu = device.type == "cuda" and getattr(args, "cache_data_in_gpu", False)
+        self.pad_to_frames = int(getattr(args, "pad_to_frames", 0)) or (
+            DEFAULT_TPU_PAD_TO_FRAMES if device.type == "tpu" else 0
+        )
         self.grad_accum_steps = max(1, int(getattr(args, "grad_accum_steps", 1)))
-        self.cuda_graphs = getattr(args, "cuda_graphs", False)
+        self.cuda_graphs = device.type == "cuda" and getattr(args, "cuda_graphs", False)
         self.decoder_cuda_graphs = (
             self.cuda_graphs
             and self.grad_accum_steps == 1
@@ -1071,6 +1245,8 @@ class Trainer:
         def timestamp():
             if self.device.type == "cuda":
                 torch.cuda.synchronize(self.device)
+            elif self.device.type == "tpu":
+                tpu_sync()
             if self.world_size > 1:
                 dist.barrier()
             return time.perf_counter()
@@ -1121,7 +1297,12 @@ class Trainer:
             if self.use_amp
             else "FP32"
         )
-        device = f"GPU {args.gpus}" if self.device.type == "cuda" else self.device.type.upper()
+        if self.device.type == "cuda":
+            device = f"GPU {args.gpus}"
+        elif self.device.type == "tpu":
+            device = f"TPU x{self.world_size}" if self.world_size > 1 else "TPU"
+        else:
+            device = self.device.type.upper()
         speakers = self.config.model.spk_embed_dim
         steps_per_epoch = math.ceil(len(self.sampler) / self.grad_accum_steps)
         parts = [
@@ -1154,15 +1335,18 @@ class Trainer:
         if args.multiscale_mel_loss:
             options.append("multiscale mel loss")
         if args.torch_compile != "off":
-            options.append(f"torch.compile {args.torch_compile}")
+            backend_suffix = " (tpu)" if self.device.type == "tpu" else ""
+            options.append(f"torch.compile {args.torch_compile}{backend_suffix}")
+        if self.device.type == "tpu":
+            options.append(f"TorchTPU {tpu_mode()}")
         if self.cuda_graphs:
             options.append("CUDA Graphs requested")
         if self.device.type == "cuda" and args.allow_tf32:
             options.append("TF32 allowed")
         if self.device.type == "cuda" and args.cudnn_benchmark:
             options.append("cuDNN autotuning")
-        if args.pad_to_frames:
-            options.append(f"padding to multiples of {args.pad_to_frames} frames")
+        if self.pad_to_frames:
+            options.append(f"padding to multiples of {self.pad_to_frames} frames")
         if args.max_batch_seconds:
             sizes = self.sampler.bucket_batch_sizes
             options.append(
@@ -1243,7 +1427,7 @@ class Trainer:
             defer_spec=self.defer_spec,
             filter_length=data.filter_length,
             hop_length=data.hop_length,
-            pad_to_frames=self.args.pad_to_frames,
+            pad_to_frames=self.pad_to_frames,
             max_frames=max_frames or None,
         )
         self.sampler = DistributedBucketSampler(
@@ -1352,6 +1536,7 @@ class Trainer:
                 args.torch_compile,
                 self.cuda_graphs,
                 decoder_cuda_graphs=self.decoder_cuda_graphs,
+                backend="tpu" if self.device.type == "tpu" else None,
             )
 
         if bf16_adamw and args.train_dtype == torch.bfloat16:
@@ -1407,7 +1592,7 @@ class Trainer:
                 static_graph=False,
             )
         self.net_g, self.net_d = net_g, net_d
-        self.freeze_discriminator = self.device.type == "cuda" or self.world_size > 1
+        self.freeze_discriminator = self.device.type in ("cuda", "tpu") or self.world_size > 1
         self.net_d_for_generator = (
             net_d.module if self.freeze_discriminator and hasattr(net_d, "module") else net_d
         )
@@ -1461,6 +1646,10 @@ class Trainer:
         state = {"cpu": torch.get_rng_state()}
         if self.device.type == "cuda":
             state["cuda"] = torch.cuda.get_rng_state(self.device)
+        elif self.device.type == "tpu":
+            tpu_state = get_tpu_rng_state(self.device)
+            if tpu_state is not None:
+                state["tpu"] = tpu_state
         return state
 
     def restore_rng(self, state):
@@ -1474,6 +1663,8 @@ class Trainer:
             torch.set_rng_state(state["cpu"])
             if self.device.type == "cuda" and "cuda" in state:
                 torch.cuda.set_rng_state(state["cuda"], self.device)
+            elif self.device.type == "tpu" and "tpu" in state:
+                set_tpu_rng_state(state["tpu"], self.device)
         except (KeyError, RuntimeError, TypeError) as e:
             print(f"Could not restore the random number generator state: {e}")
 
@@ -1532,8 +1723,10 @@ class Trainer:
             sys.exit(1)
 
     def autocast(self):
-        return torch.amp.autocast(
-            device_type="cuda", enabled=self.use_amp, dtype=self.args.train_dtype
+        if not self.use_amp:
+            return nullcontext()
+        return autocast_context(
+            self.device.type, enabled=True, dtype=self.args.train_dtype
         )
 
     def batches(self):
@@ -1650,7 +1843,7 @@ class Trainer:
         finite = torch.isfinite(norm)
         if self.world_size > 1:
             flag = finite.to(dtype=torch.int32)
-            if dist.get_backend() == "gloo" and flag.is_cuda:
+            if dist.get_backend() == "gloo" and flag.device.type != "cpu":
                 flag = flag.cpu()
             dist.all_reduce(flag, op=dist.ReduceOp.MIN)
             return bool(flag.item())
@@ -1756,7 +1949,7 @@ class Trainer:
         if not self.defer_spec:
             return spec
         data = self.config.data
-        with torch.amp.autocast(device_type=self.device.type, enabled=False):
+        with autocast_context(self.device.type, enabled=False):
             spec = spectrogram_torch(
                 spec.squeeze(1).float(),
                 data.filter_length,
@@ -1927,12 +2120,14 @@ class Trainer:
             last_d = discriminator_step + 1 == d_step_per_g_step
             self.optim_d.zero_grad(set_to_none=True)
             disc_losses = []
+            replay_devices = fork_rng_devices(self.device)
             replay = (
                 torch.random.fork_rng(
-                    devices=[] if self.device.type == "cpu" else [self.device],
-                    device_type=self.device.type,
+                    devices=replay_devices,
+                    device_type=self.device.type if replay_devices else "cpu",
                 )
-                if accumulating else nullcontext()
+                if accumulating
+                else nullcontext()
             )
             with replay:
                 for i, batch in enumerate(batches):
@@ -2044,6 +2239,8 @@ class Trainer:
             if sub.__class__.__name__ != "DiscriminatorP" or not getattr(sub, "convs", None):
                 continue
             w_2d = cls._effective_conv_weight_2d(sub.convs[-1])
+            if w_2d.device.type == "tpu":
+                w_2d = w_2d.cpu()
             row_sq = w_2d.pow(2).sum(dim=1)
             frob2 = row_sq.sum()
             # Deterministic power iteration seeded from the largest-norm row (zero RNG mutation).
@@ -2077,9 +2274,13 @@ class Trainer:
             return
         totals = torch.cat((self.loss_sums, self.loss_sums.new_tensor([self.batch_count])))
         if self.world_size > 1:
-            if dist.get_backend() == "gloo" and totals.is_cuda:
+            backend = dist.get_backend()
+            if backend == "gloo" and totals.device.type != "cpu":
                 totals = totals.cpu()
-            dist.reduce(totals, dst=0, op=dist.ReduceOp.SUM)
+            if backend == "tpu_dist":
+                dist.all_reduce(totals, op=dist.ReduceOp.SUM)
+            else:
+                dist.reduce(totals, dst=0, op=dist.ReduceOp.SUM)
         if self.rank == 0:
             loss_values = (totals[:-1] / totals[-1]).cpu().tolist()
             self.logged_losses = (loss_values[0], loss_values[1], loss_values[4])

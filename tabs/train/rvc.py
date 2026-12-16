@@ -382,9 +382,9 @@ def rvc_train_tab():
                     gpu = gr.Textbox(
                         label=i18n("GPU Number"),
                         info=i18n(
-                            "GPU indices for feature extraction and training. Enter 0 for one GPU or 0-1 for two."
+                            "Device for feature extraction and training. Enter 0 for one GPU, 0-1 for two, or tpu for TorchTPU."
                         ),
-                        placeholder=i18n("0 to ∞ separated by -"),
+                        placeholder=i18n("0 to ∞ separated by -, or tpu"),
                         value=str(get_number_of_gpus()),
                         interactive=True,
                     )
@@ -912,9 +912,9 @@ def rvc_train_tab():
                 with gr.Row():
                     pad_to_frames = gr.Dropdown(
                         label=i18n("Pad to a multiple of frames"),
-                        choices=[0, 8, 16, 32, 64],
+                        choices=[0, 8, 16, 32, 64, 128],
                         value=0,
-                        info=i18n("Use fewer input shapes at the cost of extra padding. 0 disables padding alignment."),
+                        info=i18n("Use fewer input shapes at the cost of extra padding. 0 disables padding alignment (TPU defaults to 128)."),
                     )
                     cudnn_benchmark = gr.Checkbox(
                         label=i18n("cuDNN autotuning"),

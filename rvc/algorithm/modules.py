@@ -76,7 +76,8 @@ class WaveNet(torch.nn.Module):
 
     def forward(self, x, x_mask, g=None):
         output = torch.zeros_like(x)
-        n_channels_tensor = torch.IntTensor([self.hidden_channels])
+        is_tpu = x.device.type == "tpu"
+        n_channels_tensor = None if is_tpu else torch.IntTensor([self.hidden_channels])
 
         # Apply conditional layer if global conditioning is provided
         g = self.cond_layer(g) if g is not None else None
@@ -94,7 +95,13 @@ class WaveNet(torch.nn.Module):
             )
 
             # Activation with fused Tanh-Sigmoid
-            acts = fused_add_tanh_sigmoid_multiply(x_in, g_l, n_channels_tensor)
+            if is_tpu:
+                in_act = x_in + g_l
+                acts = torch.tanh(
+                    in_act[:, : self.hidden_channels, :]
+                ) * torch.sigmoid(in_act[:, self.hidden_channels :, :])
+            else:
+                acts = fused_add_tanh_sigmoid_multiply(x_in, g_l, n_channels_tensor)
             acts = self.drop(acts)
 
             # Residual and skip connections

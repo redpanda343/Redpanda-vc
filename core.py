@@ -636,7 +636,7 @@ def _build_train_command(
     total_steps: int,
     sample_rate: int,
     batch_size: int,
-    gpu: int,
+    gpu: str,
     pretrained: bool,
     cleanup: bool,
     index_algorithm: str = "Auto",
@@ -786,7 +786,7 @@ def run_train_script(
     total_steps: int,
     sample_rate: int,
     batch_size: int,
-    gpu: int,
+    gpu: str,
     pretrained: bool,
     cleanup: bool,
     index_algorithm: str = "Auto",
@@ -896,7 +896,7 @@ def start_train_script(
     total_steps: int,
     sample_rate: int,
     batch_size: int,
-    gpu: int,
+    gpu: str,
     pretrained: bool,
     cleanup: bool,
     index_algorithm: str = "Auto",
@@ -1566,7 +1566,12 @@ def extract(**kwargs):
 @click.option(
     "--batch-size", type=click.IntRange(min=1), default=4, help="Training clips per GPU."
 )
-@click.option("--gpu", type=str, default="0", help="Training GPU indices, e.g. 0 or 0-1.")
+@click.option(
+    "--gpu",
+    type=str,
+    default="0",
+    help="Training device(s): CUDA indices (e.g. 0 or 0-1), 'tpu', 'tpu:0', 'cpu', or '-'.",
+)
 @click.option(
     "--pretrained/--no-pretrained",
     default=True,
@@ -1682,7 +1687,7 @@ def extract(**kwargs):
 )
 @click.option(
     "--torch-compile", type=click.Choice(["off", "decoder", "discriminator", "both"]),
-    default="off", help="Select training modules to compile on Linux CUDA.",
+    default="off", help="Select training modules to compile on Linux CUDA or Linux TPU.",
 )
 @click.option("--cuda-graphs", is_flag=True, help="Request CUDA graphs for compiled modules.")
 @click.option("--allow-tf32", is_flag=True, help="Allow TF32 matrix operations and convolutions.")

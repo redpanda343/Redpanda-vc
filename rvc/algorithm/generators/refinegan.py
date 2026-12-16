@@ -1,3 +1,4 @@
+import math
 import numpy as np
 import torch
 import torchaudio
@@ -8,6 +9,7 @@ from torch.nn.utils import remove_weight_norm
 from torch.utils.checkpoint import checkpoint
 
 from rvc.algorithm.commons import init_weights, get_padding, leaky_relu
+from shared.tpu import autocast_context
 
 
 class ResBlock(nn.Module):
@@ -245,7 +247,7 @@ class SineGenerator(nn.Module):
         return sines
 
     def forward(self, f0):
-        with torch.autocast(f0.device.type, enabled=False):
+        with autocast_context(f0.device.type, enabled=False):
             with torch.no_grad():
                 f0 = f0.float()
                 f0_buf = torch.zeros(
@@ -387,11 +389,44 @@ class RefineGANGenerator(nn.Module):
             nn.Conv1d(channels, 1, 7, 1, padding=3, bias=False)
         )
         self.conv_post.apply(init_weights)
+        self._tpu_resample_cache = {}
+
+    def _resample_tpu(self, x: torch.Tensor, orig_freq: int, new_freq: int) -> torch.Tensor:
+        gcd = math.gcd(orig_freq, new_freq)
+        orig_ratio = orig_freq // gcd
+        new_ratio = new_freq // gcd
+        key = (orig_ratio, new_ratio, str(x.device))
+        cached = self._tpu_resample_cache.get(key)
+        if cached is None:
+            kernel, width = torchaudio.functional.functional._get_sinc_resample_kernel(
+                orig_freq=orig_ratio,
+                new_freq=new_ratio,
+                gcd=1,
+                lowpass_filter_width=64,
+                rolloff=0.9475937167399596,
+                resampling_method="sinc_interp_kaiser",
+                beta=14.769656459379492,
+                device=torch.device("cpu"),
+                dtype=torch.float64,
+            )
+            cached = (kernel.to(device=x.device, dtype=torch.float32).contiguous(), width)
+            self._tpu_resample_cache[key] = cached
+        kernel, width = cached
+        waveform = x.float().contiguous()
+        shape = waveform.size()
+        waveform = waveform.view(-1, shape[-1])
+        num_wavs, length = waveform.shape
+        waveform = F.pad(waveform, (width, width + orig_ratio))
+        resampled = F.conv1d(waveform[:, None], kernel, stride=orig_ratio)
+        resampled = resampled.transpose(1, 2).reshape(num_wavs, -1)
+        target_length = math.ceil(new_ratio * length / orig_ratio)
+        resampled = resampled[..., :target_length]
+        return resampled.view(shape[:-1] + resampled.shape[-1:]).to(x.dtype)
 
     def forward(self, mel: torch.Tensor, f0: torch.Tensor, g: torch.Tensor = None):
         f0_size = mel.shape[-1]
         # change f0 helper to full size
-        with torch.autocast(f0.device.type, enabled=False):
+        with autocast_context(f0.device.type, enabled=False):
             f0 = F.interpolate(
                 f0.float().unsqueeze(1), size=f0_size * self.upp, mode="linear"
             )
@@ -405,16 +440,23 @@ class RefineGANGenerator(nn.Module):
             x = F.leaky_relu(x, self.leaky_relu_slope, inplace=True)
             downs.append(x)
             # attempt to cancel spectral aliasing
-            with torch.autocast(x.device.type, enabled=False):
-                x = torchaudio.functional.resample(
-                    x.float().contiguous(),
-                    orig_freq=int(f0_size * old_size),
-                    new_freq=int(f0_size * new_size),
-                    lowpass_filter_width=64,
-                    rolloff=0.9475937167399596,
-                    resampling_method="sinc_interp_kaiser",
-                    beta=14.769656459379492,
-                ).to(x.dtype)
+            with autocast_context(x.device.type, enabled=False):
+                if x.device.type == "tpu":
+                    x = self._resample_tpu(
+                        x,
+                        orig_freq=int(f0_size * old_size),
+                        new_freq=int(f0_size * new_size),
+                    )
+                else:
+                    x = torchaudio.functional.resample(
+                        x.float().contiguous(),
+                        orig_freq=int(f0_size * old_size),
+                        new_freq=int(f0_size * new_size),
+                        lowpass_filter_width=64,
+                        rolloff=0.9475937167399596,
+                        resampling_method="sinc_interp_kaiser",
+                        beta=14.769656459379492,
+                    ).to(x.dtype)
             x = block(x)
 
         # expanding spectrogram from 192 to 256 channels

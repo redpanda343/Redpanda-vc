@@ -1,6 +1,8 @@
 import torch
 from typing import Optional
 
+from shared.tpu import has_native_vector_norm
+
 
 def init_weights(m, mean=0.0, std=0.01):
     """
@@ -93,7 +95,7 @@ def rand_slice_segments(x, x_lengths=None, segment_size=4):
         x_lengths = t
     ids_str_max = x_lengths - segment_size + 1
     ids_str = (
-        torch.rand([b]).to(device=x.device, non_blocking=True) * ids_str_max
+        torch.rand([b]).to(device=x.device, non_blocking=x.device.type == "cuda") * ids_str_max
     ).to(dtype=torch.long)
     ret = slice_segments(x, ids_str, segment_size, dim=3)
     return ret, ids_str
@@ -145,6 +147,15 @@ def grad_norm(parameters, norm_type: float = 2.0):
     gradients = [p.grad.detach() for p in parameters if p.grad is not None]
     if not gradients:
         return 0.0
+
+    if (
+        gradients[0].device.type == "tpu"
+        and float(norm_type) == 2.0
+        and not has_native_vector_norm()
+    ):
+        return torch.sqrt(
+            torch.stack([(g.float() * g.float()).sum() for g in gradients]).sum()
+        )
 
     total_norm = torch.nn.utils.get_total_norm(
         gradients,

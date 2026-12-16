@@ -35,7 +35,7 @@ def _adapt_optimizer_state(optimizer_state, optimizer, model, reset_state=False)
     """Prepare saved optimizer state, migrating legacy 1-group checkpoints into multi-group optimizers."""
     overrides = {
         key: optimizer.defaults[key]
-        for key in ("fused", "foreach")
+        for key in ("fused", "foreach", "capturable")
         if key in optimizer.defaults
     }
     saved_groups = optimizer_state["param_groups"]
@@ -147,6 +147,20 @@ def load_checkpoint(checkpoint_path, model, optimizer=None, load_opt=1, reset_st
     )
 
 
+def _move_tpu_tensors_to_cpu(obj):
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().to(device="cpu", copy=True) if obj.device.type == "tpu" else obj
+    if isinstance(obj, OrderedDict):
+        return OrderedDict((k, _move_tpu_tensors_to_cpu(v)) for k, v in obj.items())
+    if isinstance(obj, dict):
+        return {k: _move_tpu_tensors_to_cpu(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_move_tpu_tensors_to_cpu(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_move_tpu_tensors_to_cpu(v) for v in obj)
+    return obj
+
+
 def save_checkpoint(
     model, optimizer, learning_rate, iteration, checkpoint_path, scaler, extra=None
 ):
@@ -171,6 +185,7 @@ def save_checkpoint(
         "scaler": scaler.state_dict(),
         **(extra or {}),
     }
+    checkpoint_data = _move_tpu_tensors_to_cpu(checkpoint_data)
 
     # Create a backwards-compatible checkpoint
     torch.save(

@@ -1,4 +1,4 @@
-"""CUDA training options. Keep benchmarking workers isolated from the real run."""
+"""CUDA and TPU training performance options. Keep benchmarking workers isolated from the real run."""
 
 import copy
 import os
@@ -14,7 +14,7 @@ TUNING_STEPS = 20
 def add_performance_arguments(parser):
     parser.add_argument(
         "--torch-compile", choices=COMPILE_TARGETS, default="off",
-        help="Compile selected fixed-segment modules with TorchInductor on Linux CUDA.",
+        help="Compile selected fixed-segment modules with TorchInductor on Linux CUDA or TorchTPU on Linux TPU.",
     )
     parser.add_argument(
         "--cuda-graphs", action="store_true",
@@ -54,20 +54,34 @@ def configure_cuda(args):
 
 
 def compile_models(
-    generator, discriminator, target, cuda_graphs, decoder_cuda_graphs=None
+    generator,
+    discriminator,
+    target,
+    cuda_graphs,
+    decoder_cuda_graphs=None,
+    backend=None,
 ):
     # Compile in place (or per sub-discriminator pair) so pretrained, EMA, and
     # exported state_dict keys stay unchanged and DDP still overlaps backward
     # all-reduces across sub-discriminators.
     dec_graphs = cuda_graphs if decoder_cuda_graphs is None else decoder_cuda_graphs
     if target in ("decoder", "both"):
-        generator.dec.compile(mode="reduce-overhead" if dec_graphs else "default")
+        if backend is not None:
+            generator.dec.compile(backend=backend)
+        else:
+            generator.dec.compile(mode="reduce-overhead" if dec_graphs else "default")
     if target in ("discriminator", "both"):
         disc_mode = "reduce-overhead" if cuda_graphs else "default"
         if hasattr(discriminator, "compile_submodules"):
-            discriminator.compile_submodules(mode=disc_mode)
+            if backend is not None:
+                discriminator.compile_submodules(backend=backend)
+            else:
+                discriminator.compile_submodules(mode=disc_mode)
         else:
-            discriminator.compile(mode=disc_mode)
+            if backend is not None:
+                discriminator.compile(backend=backend)
+            else:
+                discriminator.compile(mode=disc_mode)
 
 
 def enable_nccl_diagnostics():

@@ -7,6 +7,7 @@ from torch.nn.utils.parametrizations import spectral_norm, weight_norm
 
 from rvc.algorithm.commons import get_padding
 from rvc.algorithm.residuals import LRELU_SLOPE
+from shared.tpu import autocast_context, reflect_pad_1d, stft_magnitude_dft
 
 
 class MultiPeriodDiscriminator(torch.nn.Module):
@@ -71,27 +72,30 @@ class MultiPeriodDiscriminator(torch.nn.Module):
             y_d_g, fmap_g = d(y_hat)
         return y_d_r, y_d_g, fmap_r, fmap_g
 
-    def compile_submodules(self, mode: str = "default"):
+    def compile_submodules(self, mode: str = "default", backend: Optional[str] = None):
         # Compile each sub-discriminator's (real, fake) pair separately so
         # real/fake outputs stay disjoint under CUDA Graphs while each ~33 MB
         # discriminator still releases gradients to DDP during backward.
         # Give each closure a distinct code object so the 7-9 sub-discriminators
         # do not share TorchDynamo's default recompile_limit (8).
-        # Leave DiscriminatorR eager: torch.stft(..., return_complex=True) triggers
-        # TorchInductor's complex-op fallback warning and runs slower than eager.
+        # On CUDA Inductor, leave DiscriminatorR eager: torch.stft(..., return_complex=True)
+        # triggers TorchInductor's complex-op fallback warning and runs slower than eager.
         compiled = []
         for index, d in enumerate(self.discriminators):
             def pair(y, y_hat, disc=d):
                 return self._run_sub_discriminator(disc, y, y_hat)
 
-            if isinstance(d, DiscriminatorR):
+            if isinstance(d, DiscriminatorR) and backend != "tpu":
                 compiled.append(pair)
                 continue
 
             name = f"_compiled_sub_disc_{index}"
             pair.__name__ = name
             pair.__code__ = pair.__code__.replace(co_name=name)
-            compiled.append(torch.compile(pair, mode=mode))
+            if backend is not None:
+                compiled.append(torch.compile(pair, backend=backend))
+            else:
+                compiled.append(torch.compile(pair, mode=mode))
         self._compiled_pairs = compiled
 
     def forward(self, y, y_hat):
@@ -205,7 +209,10 @@ class DiscriminatorP(torch.nn.Module):
         b, c, t = x.shape
         if t % self.period != 0:
             n_pad = self.period - (t % self.period)
-            x = torch.nn.functional.pad(x, (0, n_pad), "reflect")
+            if x.device.type == "tpu":
+                x = reflect_pad_1d(x, 0, n_pad)
+            else:
+                x = torch.nn.functional.pad(x, (0, n_pad), "reflect")
         x = x.view(b, c, -1, self.period)
 
         for conv in self.convs:
@@ -290,22 +297,33 @@ class DiscriminatorR(torch.nn.Module):
     def spectrogram(self, x):
         n_fft, hop_length, win_length = self.resolution
         pad = int((n_fft - hop_length) / 2)
-        with torch.autocast(x.device.type, enabled=False):
-            x = F.pad(
-                x.float(),
-                (pad, pad),
-                mode="reflect",
-            ).squeeze(1)
-            x = torch.stft(
-                x,
-                n_fft=n_fft,
-                hop_length=hop_length,
-                win_length=win_length,
-                window=torch.ones(win_length, device=x.device, dtype=torch.float32),
-                center=False,
-                return_complex=True,
-            )
+        with autocast_context(x.device.type, enabled=False):
+            if x.device.type == "tpu":
+                x = reflect_pad_1d(x.float().squeeze(1), pad, pad)
+                mag = stft_magnitude_dft(
+                    x,
+                    n_fft=n_fft,
+                    hop_size=hop_length,
+                    win_size=win_length,
+                    window_type="ones",
+                    center=False,
+                )
+            else:
+                x = F.pad(
+                    x.float(),
+                    (pad, pad),
+                    mode="reflect",
+                ).squeeze(1)
+                x = torch.stft(
+                    x,
+                    n_fft=n_fft,
+                    hop_length=hop_length,
+                    win_length=win_length,
+                    window=torch.ones(win_length, device=x.device, dtype=torch.float32),
+                    center=False,
+                    return_complex=True,
+                )
 
-            mag = torch.sqrt(x.real.pow(2) + x.imag.pow(2) + 1e-6)  # [B, F, TT]
+                mag = torch.sqrt(x.real.pow(2) + x.imag.pow(2) + 1e-6)  # [B, F, TT]
 
         return mag

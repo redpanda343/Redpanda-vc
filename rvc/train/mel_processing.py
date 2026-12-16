@@ -1,6 +1,9 @@
+import math
 import torch
 import torch.utils.data
 from librosa.filters import mel as librosa_mel_fn
+
+from shared.tpu import reflect_pad_1d, stft_magnitude_dft
 
 mel_basis = {}
 hann_window = {}
@@ -18,6 +21,19 @@ def spectrogram_torch(y, n_fft, hop_size, win_size, center=False, padded=False):
         center (bool, optional): Whether to center the window. Defaults to False.
         padded (bool, optional): Whether y is already reflect-padded by (n_fft - hop_size) // 2 on each side.
     """
+    if y.device.type == "tpu":
+        if not padded:
+            pad = int((n_fft - hop_size) / 2)
+            y = reflect_pad_1d(y, pad, pad)
+        return stft_magnitude_dft(
+            y,
+            n_fft=n_fft,
+            hop_size=hop_size,
+            win_size=win_size,
+            window_type="hann",
+            center=center,
+        )
+
     global hann_window
     dtype_device = str(y.dtype) + "_" + str(y.device)
     wnsize_dtype_device = str(win_size) + "_" + dtype_device
@@ -123,7 +139,7 @@ class MultiScaleMelSpectrogramLoss(torch.nn.Module):
         super().__init__()
         self.sample_rate = sample_rate
         self.loss_fn = loss_fn
-        self.log_base = torch.log(torch.tensor(10.0))
+        self.log_base = math.log(10.0)
         self.stft_params: list[tuple] = []
         self.hann_window: dict[tuple, torch.Tensor] = {}
         self.mel_banks: dict[tuple, torch.Tensor] = {}
@@ -140,23 +156,33 @@ class MultiScaleMelSpectrogramLoss(torch.nn.Module):
         # depend on wav.dtype (avoids duplicating FP32 buffers for real vs fake).
         win_key = (window_length, wav.device)
         mel_key = (n_mels, window_length, wav.device)
-        # caching hann window
-        if win_key not in self.hann_window:
-            self.hann_window[win_key] = torch.hann_window(
-                window_length, device=wav.device, dtype=torch.float32
-            )
-
         wav = wav.squeeze(1)  # -> torch(B, T)
 
-        stft = torch.stft(
-            wav.float(),
-            n_fft=window_length,
-            hop_length=window_length // 4,
-            window=self.hann_window[win_key],
-            return_complex=True,
-        )  # -> torch (B, window_length // 2 + 1, (T - window_length)/hop_length + 1)
+        if wav.device.type == "tpu":
+            magnitude = stft_magnitude_dft(
+                wav.float(),
+                n_fft=window_length,
+                hop_size=window_length // 4,
+                win_size=window_length,
+                window_type="hann",
+                center=True,
+            )
+        else:
+            # caching hann window
+            if win_key not in self.hann_window:
+                self.hann_window[win_key] = torch.hann_window(
+                    window_length, device=wav.device, dtype=torch.float32
+                )
 
-        magnitude = torch.sqrt(stft.real.pow(2) + stft.imag.pow(2) + 1e-6)
+            stft = torch.stft(
+                wav.float(),
+                n_fft=window_length,
+                hop_length=window_length // 4,
+                window=self.hann_window[win_key],
+                return_complex=True,
+            )  # -> torch (B, window_length // 2 + 1, (T - window_length)/hop_length + 1)
+
+            magnitude = torch.sqrt(stft.real.pow(2) + stft.imag.pow(2) + 1e-6)
 
         # caching mel filter
         if mel_key not in self.mel_banks:

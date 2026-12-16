@@ -230,6 +230,8 @@ class TextAudioCollateMultiNSFsid:
             extra = max(0, padded - longest)
             max_phone_len += extra
             max_spec_len += extra * (self.hop_length if self.defer_spec else 1)
+            if self.hop_length:
+                max_wave_len += extra * self.hop_length
         spec_lengths = torch.LongTensor([frame_counts[i] for i in order])
         wave_lengths = torch.LongTensor([x[1].size(1) for x in rows])
         spec_padded = torch.zeros(
