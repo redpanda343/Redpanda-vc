@@ -8,7 +8,7 @@ import numpy as np
 from sklearn.cluster import MiniBatchKMeans
 
 # Parse command line arguments
-exp_dir = str(sys.argv[1])
+exp_dir = os.path.normpath(sys.argv[1])
 index_algorithm = str(sys.argv[2])
 
 feature_dir = os.path.join(exp_dir, "extracted")
@@ -57,10 +57,11 @@ else:
     except (FileNotFoundError, json.JSONDecodeError):
         pass
 
-    if dataset_format == "flac":
+    filelist_path = os.path.join(exp_dir, "filelist.txt")
+    if os.path.isfile(filelist_path) or dataset_format == "flac":
+        # Index each training feature once, excluding external mutes and stale files.
         feature_dir_abs = os.path.normcase(os.path.abspath(feature_dir))
-        feature_paths = []
-        filelist_path = os.path.join(exp_dir, "filelist.txt")
+        listed_features = set()
         with open(filelist_path, "r", encoding="utf-8") as f:
             for line in f:
                 parts = line.strip().split("|")
@@ -68,12 +69,14 @@ else:
                     continue
                 feature_path = os.path.abspath(parts[1])
                 if os.path.normcase(os.path.dirname(feature_path)) == feature_dir_abs:
-                    feature_paths.append(feature_path)
-        feature_paths = sorted(set(feature_paths))
+                    listed_features.add(feature_path)
+        feature_paths = sorted(listed_features)
     else:
+        # Legacy WAV experiments may only have the extracted feature directory.
         feature_paths = [
             os.path.join(feature_dir, name)
             for name in sorted(os.listdir(feature_dir))
+            if name.lower().endswith(".npy") and not name.lower().endswith(".flac.npy")
         ]
 
     for feature_path in feature_paths:

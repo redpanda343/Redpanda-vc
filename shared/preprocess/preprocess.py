@@ -27,8 +27,7 @@ from shared.preprocess.constants import (
     SIMPLE_TRUNCATE_TO_SECONDS,
 )
 from shared.preprocess.dataset import (
-    clear_flac_preprocess_artifacts,
-    clear_simple_preprocess_artifacts,
+    clear_preprocess_artifacts,
     format_duration,
     normalize_dataset_format,
     save_dataset_duration,
@@ -221,10 +220,7 @@ def preprocess_training_set(
         )
         sys.exit(1)
 
-    if cut_preprocess == "Simple":
-        clear_simple_preprocess_artifacts(exp_dir)
-    elif dataset_format == "flac":
-        clear_flac_preprocess_artifacts(exp_dir)
+    clear_preprocess_artifacts(exp_dir, sources)
     uses_fireredvad = normalization_mode == "post"
     use_fireredvad_gpu = uses_fireredvad and fireredvad_cuda_available()
     if use_fireredvad_gpu:

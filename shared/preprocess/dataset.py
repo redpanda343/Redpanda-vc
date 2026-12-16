@@ -2,6 +2,7 @@ import concurrent.futures
 import json
 import os
 import shutil
+from pathlib import Path
 
 import numpy as np
 import soundfile as sf
@@ -89,17 +90,19 @@ def write_training_audio(
     audio: np.ndarray,
     dataset_format: str,
 ):
-    """Write a processed training slice without changing the existing WAV path."""
+    """Write a processed training slice in the selected encoding."""
     audio = np.asarray(audio, dtype=np.float32)
     if not np.all(np.isfinite(audio)):
         raise ValueError(
             f"Cannot write non-finite audio samples to {stem}.{dataset_format}"
         )
     if dataset_format == "wav":
+        # Float decoding divides PCM16 by 32768. Saturate +1 before casting.
+        pcm = np.rint(np.clip(audio, -1.0, 1.0) * 32768.0)
         wavfile.write(
             os.path.join(directory, f"{stem}.wav"),
             sample_rate,
-            (np.clip(audio, -1.0, 1.0) * 32767.0).astype(np.int16),
+            np.minimum(pcm, 32767).astype(np.int16),
         )
         return
     if dataset_format == "wav_float32":
@@ -183,29 +186,9 @@ class BoundedAudioWriter:
         return False
 
 
-def clear_flac_preprocess_artifacts(exp_dir: str):
-    """Remove only FLAC-derived caches so a FLAC reprocess cannot reuse stale data."""
-    patterns_by_directory = {
-        "sliced_audios": (".flac", ".spec.pt"),
-        "sliced_audios_16k": (".flac",),
-        "f0": (".flac.npy",),
-        "f0_voiced": (".flac.npy",),
-        "extracted": (".flac.npy",),
-    }
-    for directory_name, suffixes in patterns_by_directory.items():
-        directory = os.path.join(exp_dir, directory_name)
-        if not os.path.isdir(directory):
-            continue
-        for filename in os.listdir(directory):
-            if filename.lower().endswith(suffixes):
-                os.remove(os.path.join(directory, filename))
-
-    filelist_path = os.path.join(exp_dir, "filelist.txt")
-    if os.path.isfile(filelist_path):
-        os.remove(filelist_path)
-
-
-def clear_simple_preprocess_artifacts(exp_dir: str):
+def clear_preprocess_artifacts(exp_dir: str, sources):
+    """Slice names are reused on every run, so invalidate all dependent files."""
+    experiment = Path(exp_dir)
     patterns_by_directory = {
         "sliced_audios": (".wav", ".flac", ".spec.pt"),
         "sliced_audios_16k": (".wav", ".flac"),
@@ -213,17 +196,26 @@ def clear_simple_preprocess_artifacts(exp_dir: str):
         "f0_voiced": (".wav.npy", ".flac.npy"),
         "extracted": (".npy",),
     }
-    for directory_name, suffixes in patterns_by_directory.items():
-        directory = os.path.join(exp_dir, directory_name)
-        if not os.path.isdir(directory):
-            continue
-        for filename in os.listdir(directory):
-            if filename.lower().endswith(suffixes):
-                os.remove(os.path.join(directory, filename))
+    # Experiments can share a dataset through symlinks. Never clear the target.
+    for name in patterns_by_directory:
+        directory = experiment / name
+        if directory.is_symlink():
+            raise ValueError(f"Cannot reprocess shared dataset directory: {directory}")
+    input_dirs = {os.path.dirname(path) for path, _ in sources}
+    for name in ("sliced_audios", "sliced_audios_16k"):
+        directory = (experiment / name).resolve()
+        if any(Path(parent).resolve() == directory for parent in input_dirs):
+            raise ValueError(f"Training input overlaps preprocessing output: {directory}")
 
-    filelist_path = os.path.join(exp_dir, "filelist.txt")
-    if os.path.isfile(filelist_path):
-        os.remove(filelist_path)
+    for name in ("filelist.txt", f"{experiment.name}.index"):
+        (experiment / name).unlink(missing_ok=True)
+    for name, suffixes in patterns_by_directory.items():
+        directory = experiment / name
+        if not directory.is_dir():
+            continue
+        for path in directory.iterdir():
+            if path.name.lower().endswith(suffixes) and path.is_file():
+                path.unlink()
 
 
 def format_duration(seconds):
