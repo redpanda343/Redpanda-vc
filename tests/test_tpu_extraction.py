@@ -1,0 +1,172 @@
+import os
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+import torch
+
+from shared.extract import extract as extract_mod
+from shared.predictors.RMVPE import RMVPE0Predictor
+from shared.tpu import _weight_norm_forward_tpu, is_tpu_device
+from shared.utils import (
+    extract_embedding_features,
+    extract_embedding_features_batch_tpu,
+    load_embedding,
+)
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CONTENTVEC_BIN = os.path.join(
+    REPO_ROOT, "models", "embedders", "contentvec", "pytorch_model.bin"
+)
+RMVPE_PT = os.path.join(REPO_ROOT, "models", "predictors", "rmvpe_rvc.pt")
+
+
+def _make_sine_clips(lengths, sr=16000):
+    clips = []
+    for idx, length in enumerate(lengths):
+        t = np.arange(length, dtype=np.float32) / sr
+        freq = 180.0 + 55.0 * idx
+        wave = 0.25 * np.sin(2.0 * np.pi * freq * t) + 0.1 * np.sin(
+            4.0 * np.pi * freq * t
+        )
+        clips.append(wave.astype(np.float32))
+    return clips
+
+
+class TPUExtractionTests(unittest.TestCase):
+    def test_is_tpu_device(self):
+        self.assertTrue(is_tpu_device("tpu"))
+        self.assertTrue(is_tpu_device("tpu:0"))
+        self.assertTrue(is_tpu_device("TPU:1"))
+        self.assertFalse(is_tpu_device("cpu"))
+        self.assertFalse(is_tpu_device("cuda:0"))
+        self.assertFalse(is_tpu_device("xla:0"))
+        self.assertFalse(is_tpu_device(None))
+        self.assertFalse(is_tpu_device(torch.device("cpu")))
+
+    def test_weight_norm_fallback_matches_native(self):
+        torch.manual_seed(0)
+        for shape, dim in (((16, 8, 5), 0), ((16, 8, 128), 2), ((8, 4), None)):
+            v = torch.randn(shape, dtype=torch.float32)
+            if dim is None:
+                g = torch.randn((), dtype=torch.float32)
+            else:
+                g_shape = [1] * len(shape)
+                g_shape[dim] = shape[dim]
+                g = torch.randn(g_shape, dtype=torch.float32)
+            expected = torch._weight_norm(v, g, -1 if dim is None else dim)
+            actual = _weight_norm_forward_tpu(v, g, dim)
+            torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+
+    def test_resolve_extraction_devices(self):
+        with patch.object(extract_mod, "tpu_available", return_value=True), patch.object(
+            torch.cuda, "is_available", return_value=False
+        ):
+            self.assertEqual(extract_mod.resolve_extraction_devices("-"), ["tpu"])
+            self.assertEqual(extract_mod.resolve_extraction_devices("tpu"), ["tpu"])
+            self.assertEqual(extract_mod.resolve_extraction_devices("tpu:0"), ["tpu:0"])
+            self.assertEqual(extract_mod.resolve_extraction_devices("0"), ["tpu"])
+            self.assertEqual(extract_mod.resolve_extraction_devices("cpu"), ["cpu"])
+
+        with patch.object(extract_mod, "tpu_available", return_value=False), patch.object(
+            torch.cuda, "is_available", return_value=False
+        ):
+            self.assertEqual(extract_mod.resolve_extraction_devices("-"), ["cpu"])
+            self.assertEqual(extract_mod.resolve_extraction_devices("0"), ["cuda:0"])
+            with self.assertRaises(RuntimeError):
+                extract_mod.resolve_extraction_devices("tpu")
+
+    def test_tpu_extraction_method_guards(self):
+        dummy_files = [("a.wav", "a.f0.npy", "a.f0v.npy", "a.emb.npy")]
+
+        class _NoopProgress:
+            def update(self, n):
+                pass
+
+            def set_description(self, s):
+                pass
+
+        with self.assertRaisesRegex(RuntimeError, "RMVPE"):
+            extract_mod.run_unified_extraction(
+                dummy_files,
+                devices=["tpu"],
+                f0_method="swift",
+                embedder_model="contentvec",
+                version="v2",
+                threads=2,
+                progress=_NoopProgress(),
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "ContentVec"):
+            extract_mod.run_unified_extraction(
+                dummy_files,
+                devices=["tpu"],
+                f0_method="rmvpe",
+                embedder_model="spin-v2",
+                version="v2",
+                threads=2,
+                progress=_NoopProgress(),
+            )
+
+    @unittest.skipUnless(os.path.isfile(CONTENTVEC_BIN), "ContentVec weights not present")
+    def test_contentvec_tpu_batch_matches_single_clip(self):
+        # Mix lengths across two 64000-sample buckets and partial batches (batch_size=2).
+        clips = _make_sine_clips([11234, 29100, 48777, 71321])
+        for version in ("v2", "v1"):
+            model = load_embedding("contentvec", version).to("cpu").float().eval()
+            with torch.no_grad():
+                expected = [
+                    extract_embedding_features(
+                        model,
+                        torch.from_numpy(clip).unsqueeze(0),
+                        version,
+                    )
+                    .squeeze(0)
+                    .numpy()
+                    for clip in clips
+                ]
+            actual = extract_embedding_features_batch_tpu(
+                model,
+                clips,
+                version=version,
+                device=torch.device("cpu"),
+                batch_size=2,
+                bucket_samples=64000,
+            )
+            self.assertEqual(len(actual), len(expected))
+            for idx, (act, exp) in enumerate(zip(actual, expected)):
+                self.assertEqual(
+                    act.shape, exp.shape, f"Shape mismatch for {version} clip {idx}"
+                )
+                np.testing.assert_allclose(
+                    act,
+                    exp,
+                    atol=1e-4,
+                    rtol=1e-4,
+                    err_msg=f"Parity mismatch for {version} clip {idx}",
+                )
+
+    @unittest.skipUnless(os.path.isfile(RMVPE_PT), "RMVPE weights not present")
+    def test_rmvpe_tpu_batch_matches_single_clip(self):
+        # Mix lengths below and above one 512-frame bucket (512 * 160 = 81920 samples)
+        # with a partial tail batch (3 clips with batch_size=2).
+        clips = _make_sine_clips([18500, 44320, 91200])
+        predictor = RMVPE0Predictor(RMVPE_PT, device="cpu")
+        expected = [predictor.infer_from_audio(clip, thred=0.03) for clip in clips]
+        actual = predictor.infer_from_audio_batch_tpu(
+            clips, thred=0.03, batch_size=2, bucket_step=512
+        )
+        self.assertEqual(len(actual), len(expected))
+        for idx, (act, exp) in enumerate(zip(actual, expected)):
+            self.assertEqual(act.shape, exp.shape, f"Shape mismatch for clip {idx}")
+            np.testing.assert_allclose(
+                act,
+                exp,
+                atol=1e-3,
+                rtol=1e-4,
+                err_msg=f"RMVPE F0 parity mismatch for clip {idx}",
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

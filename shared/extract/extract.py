@@ -8,12 +8,15 @@ import sys
 import tempfile
 import traceback
 
+now_dir = os.getcwd()
+if now_dir not in sys.path:
+    sys.path.append(now_dir)
+
+from shared.tpu import device as tpu_device, is_tpu_device, require_tpu, tpu_available
+
 import numpy as np
 import torch
 import tqdm
-
-now_dir = os.getcwd()
-sys.path.append(os.path.join(now_dir))
 
 # Zluda hijack
 import shared.zluda
@@ -29,6 +32,8 @@ from shared.utils import (
 from shared.extract.preparing_files import generate_config, generate_filelist
 
 CUDA_CHUNK_SIZE = 32
+TPU_CHUNK_SIZE = 32
+TPU_BATCH_SIZE = 8
 CPU_CHUNK_SIZE = 8
 CUDA_MAX_RMVPE_FRAMES = 12288
 CPU_MAX_RMVPE_FRAMES = 2048
@@ -36,6 +41,24 @@ CUDA_MAX_EMB_SAMPLES = 16000 * 64
 CPU_MAX_EMB_SAMPLES = 16000 * 16
 PM_CHUNK_SIZE = 16
 MAX_PENDING_WRITES = 8
+
+
+def resolve_extraction_devices(gpus):
+    raw = str(gpus).strip()
+    lower = raw.lower()
+    if lower in ("", "-"):
+        return ["tpu"] if tpu_available() else ["cpu"]
+    if lower == "cpu":
+        return ["cpu"]
+    if lower == "tpu" or lower.startswith("tpu:"):
+        if not tpu_available():
+            raise RuntimeError(
+                "TPU was requested for extraction, but no TorchTPU device is available."
+            )
+        return [lower]
+    if not torch.cuda.is_available() and tpu_available():
+        return ["tpu"]
+    return [f"cuda:{idx.strip()}" for idx in raw.split("-") if idx.strip()]
 
 
 def readable_npy(path):
@@ -225,8 +248,17 @@ def _process_device_chunks(
     progress_cb,
     stop_check,
 ):
-    is_cuda = torch.device(device).type == "cuda"
-    if is_cuda:
+    is_tpu = is_tpu_device(device)
+    is_cuda = not is_tpu and torch.device(device).type == "cuda"
+    if is_tpu:
+        require_tpu()
+        dev_index = None
+        if isinstance(device, str) and ":" in device:
+            dev_index = int(device.split(":", 1)[1])
+        elif hasattr(device, "index"):
+            dev_index = device.index
+        device = tpu_device(dev_index)
+    elif is_cuda:
         torch.cuda.set_device(torch.device(device))
 
     f0_extractor = None
@@ -244,9 +276,18 @@ def _process_device_chunks(
         embedder.eval()
         expected_dim = int(getattr(embedder, "feature_dim", 256 if version == "v1" else 768))
 
-    max_batch = CUDA_CHUNK_SIZE if is_cuda else CPU_CHUNK_SIZE
-    max_rmvpe_frames = CUDA_MAX_RMVPE_FRAMES if is_cuda else CPU_MAX_RMVPE_FRAMES
-    max_emb_samples = CUDA_MAX_EMB_SAMPLES if is_cuda else CPU_MAX_EMB_SAMPLES
+    if is_tpu:
+        max_batch = TPU_BATCH_SIZE
+        max_rmvpe_frames = CUDA_MAX_RMVPE_FRAMES
+        max_emb_samples = CUDA_MAX_EMB_SAMPLES
+    elif is_cuda:
+        max_batch = CUDA_CHUNK_SIZE
+        max_rmvpe_frames = CUDA_MAX_RMVPE_FRAMES
+        max_emb_samples = CUDA_MAX_EMB_SAMPLES
+    else:
+        max_batch = CPU_CHUNK_SIZE
+        max_rmvpe_frames = CPU_MAX_RMVPE_FRAMES
+        max_emb_samples = CPU_MAX_EMB_SAMPLES
 
     loader_workers = max(2, min(6, io_threads))
     writer_workers = max(2, min(4, io_threads))
@@ -533,8 +574,15 @@ def _run_device_pool(
     if not devices:
         raise ValueError("No extraction devices were selected.")
 
-    is_cuda_pool = all(torch.device(d).type == "cuda" for d in devices)
-    chunk_size = CUDA_CHUNK_SIZE if is_cuda_pool else CPU_CHUNK_SIZE
+    is_tpu_pool = any(is_tpu_device(d) for d in devices)
+    is_cuda_pool = not is_tpu_pool and all(torch.device(d).type == "cuda" for d in devices)
+    if is_tpu_pool:
+        chunk_size = TPU_CHUNK_SIZE
+        # Run TorchTPU extraction in-process on a single TPU device to avoid
+        # spawning competing PJRT workers without slice topology coordination.
+        devices = [next(d for d in devices if is_tpu_device(d))]
+    else:
+        chunk_size = CUDA_CHUNK_SIZE if is_cuda_pool else CPU_CHUNK_SIZE
     chunks = _build_lpt_chunks(items, chunk_size)
     active_devices = devices[: len(chunks)]
     threads_per_device = max(2, int(threads) // max(1, len(active_devices)))
@@ -587,9 +635,19 @@ def run_unified_extraction(
         return
     if not devices:
         raise ValueError("No extraction devices were selected.")
+    using_tpu = any(is_tpu_device(device) for device in devices)
+    if using_tpu:
+        if f0_method not in {"rmvpe", "pm"}:
+            raise RuntimeError(
+                f"TPU extraction currently supports RMVPE (or CPU PM) for F0, not '{f0_method}'."
+            )
+        if embedder_model != "contentvec":
+            raise RuntimeError(
+                f"TPU extraction currently supports ContentVec only, not '{embedder_model}'."
+            )
     if f0_method == "swift" and (
         not torch.cuda.is_available()
-        or any(torch.device(device).type != "cuda" for device in devices)
+        or any(is_tpu_device(device) or torch.device(device).type != "cuda" for device in devices)
     ):
         raise RuntimeError(
             "SwiftF0 training extraction requires a CUDA GPU. Select a GPU or use RMVPE."
@@ -808,7 +866,7 @@ if __name__ == "__main__":
         )
         sys.exit(1)
 
-    devices = ["cpu"] if gpus == "-" else [f"cuda:{idx}" for idx in gpus.split("-")]
+    devices = resolve_extraction_devices(gpus)
 
     with tqdm.tqdm(
         total=2 * len(files),

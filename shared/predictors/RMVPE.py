@@ -6,6 +6,8 @@ import numpy as np
 from librosa.filters import mel
 from typing import List
 
+from shared.tpu import is_tpu_device, require_tpu
+
 N_MELS = 128
 N_CLASS = 360
 
@@ -50,11 +52,21 @@ class ConvBlockRes(nn.Module):
         else:
             self.is_shortcut = False
 
-    def forward(self, x):
-        if self.is_shortcut:
-            return self.conv(x) + self.shortcut(x)
-        else:
+    def forward(self, x, mask=None):
+        if mask is None:
+            if self.is_shortcut:
+                return self.conv(x) + self.shortcut(x)
             return self.conv(x) + x
+        x = x * mask
+        h = self.conv[0](x)
+        h = self.conv[1](h)
+        h = self.conv[2](h)
+        h = h * mask
+        h = self.conv[3](h)
+        h = self.conv[4](h)
+        h = self.conv[5](h)
+        out = h + (self.shortcut(x) if self.is_shortcut else x)
+        return out * mask
 
 
 class ResEncoderBlock(nn.Module):
@@ -82,9 +94,9 @@ class ResEncoderBlock(nn.Module):
         if self.kernel_size is not None:
             self.pool = nn.AvgPool2d(kernel_size=kernel_size)
 
-    def forward(self, x):
+    def forward(self, x, mask=None):
         for i in range(self.n_blocks):
-            x = self.conv[i](x)
+            x = self.conv[i](x, mask=mask)
         if self.kernel_size is not None:
             return x, self.pool(x)
         else:
@@ -133,13 +145,19 @@ class Encoder(nn.Module):
         self.out_size = in_size
         self.out_channel = out_channels
 
-    def forward(self, x: torch.Tensor):
+    def forward(self, x: torch.Tensor, mask=None):
         concat_tensors: List[torch.Tensor] = []
+        masks = []
         x = self.bn(x)
+        if mask is not None:
+            x = x * mask
         for i in range(self.n_encoders):
-            t, x = self.layers[i](x)
+            masks.append(mask)
+            t, x = self.layers[i](x, mask=mask)
             concat_tensors.append(t)
-        return x, concat_tensors
+            if mask is not None:
+                mask = F.avg_pool2d(mask, kernel_size=(2, 1))
+        return x, concat_tensors, mask, masks
 
 
 class Intermediate(nn.Module):
@@ -166,9 +184,9 @@ class Intermediate(nn.Module):
                 ResEncoderBlock(out_channels, out_channels, None, n_blocks, momentum)
             )
 
-    def forward(self, x):
+    def forward(self, x, mask=None):
         for i in range(self.n_inters):
-            x = self.layers[i](x)
+            x = self.layers[i](x, mask=mask)
         return x
 
 
@@ -206,11 +224,13 @@ class ResDecoderBlock(nn.Module):
         for _ in range(n_blocks - 1):
             self.conv2.append(ConvBlockRes(out_channels, out_channels, momentum))
 
-    def forward(self, x, concat_tensor):
+    def forward(self, x, concat_tensor, mask=None):
         x = self.conv1(x)
+        if mask is not None:
+            x = x * mask
         x = torch.cat((x, concat_tensor), dim=1)
         for i in range(self.n_blocks):
-            x = self.conv2[i](x)
+            x = self.conv2[i](x, mask=mask)
         return x
 
 
@@ -237,9 +257,10 @@ class Decoder(nn.Module):
             )
             in_channels = out_channels
 
-    def forward(self, x, concat_tensors):
+    def forward(self, x, concat_tensors, masks=None):
         for i in range(self.n_decoders):
-            x = self.layers[i](x, concat_tensors[-1 - i])
+            m = masks[-1 - i] if masks is not None else None
+            x = self.layers[i](x, concat_tensors[-1 - i], mask=m)
         return x
 
 
@@ -279,10 +300,10 @@ class DeepUnet(nn.Module):
             self.encoder.out_channel, en_de_layers, kernel_size, n_blocks
         )
 
-    def forward(self, x):
-        x, concat_tensors = self.encoder(x)
-        x = self.intermediate(x)
-        x = self.decoder(x, concat_tensors)
+    def forward(self, x, mask=None):
+        x, concat_tensors, mask_low, masks = self.encoder(x, mask=mask)
+        x = self.intermediate(x, mask=mask_low)
+        x = self.decoder(x, concat_tensors, masks=masks)
         return x
 
 
@@ -386,35 +407,37 @@ class MelSpectrogram(torch.nn.Module):
         self.clamp = clamp
 
     def forward(self, audio, keyshift=0, speed=1, center=True):
-        factor = 2 ** (keyshift / 12)
-        n_fft_new = int(np.round(self.n_fft * factor))
-        win_length_new = int(np.round(self.win_length * factor))
-        hop_length_new = int(np.round(self.hop_length * speed))
-        keyshift_key = str(keyshift) + "_" + str(audio.device)
-        if keyshift_key not in self.hann_window:
-            self.hann_window[keyshift_key] = torch.hann_window(win_length_new).to(
-                audio.device
+        with torch.amp.autocast(device_type=audio.device.type, enabled=False):
+            audio = audio.float()
+            factor = 2 ** (keyshift / 12)
+            n_fft_new = int(np.round(self.n_fft * factor))
+            win_length_new = int(np.round(self.win_length * factor))
+            hop_length_new = int(np.round(self.hop_length * speed))
+            keyshift_key = str(keyshift) + "_" + str(audio.device)
+            if keyshift_key not in self.hann_window:
+                self.hann_window[keyshift_key] = torch.hann_window(win_length_new).to(
+                    audio.device
+                )
+            fft = torch.stft(
+                audio,
+                n_fft=n_fft_new,
+                hop_length=hop_length_new,
+                win_length=win_length_new,
+                window=self.hann_window[keyshift_key],
+                center=center,
+                return_complex=True,
             )
-        fft = torch.stft(
-            audio,
-            n_fft=n_fft_new,
-            hop_length=hop_length_new,
-            win_length=win_length_new,
-            window=self.hann_window[keyshift_key],
-            center=center,
-            return_complex=True,
-        )
 
-        magnitude = torch.sqrt(fft.real.pow(2) + fft.imag.pow(2))
-        if keyshift != 0:
-            size = self.n_fft // 2 + 1
-            resize = magnitude.size(1)
-            if resize < size:
-                magnitude = F.pad(magnitude, (0, 0, 0, size - resize))
-            magnitude = magnitude[:, :size, :] * self.win_length / win_length_new
-        mel_output = torch.matmul(self.mel_basis, magnitude)
-        log_mel_spec = torch.log(torch.clamp(mel_output, min=self.clamp))
-        return log_mel_spec
+            magnitude = torch.sqrt(fft.real.pow(2) + fft.imag.pow(2))
+            if keyshift != 0:
+                size = self.n_fft // 2 + 1
+                resize = magnitude.size(1)
+                if resize < size:
+                    magnitude = F.pad(magnitude, (0, 0, 0, size - resize))
+                magnitude = magnitude[:, :size, :] * self.win_length / win_length_new
+            mel_output = torch.matmul(self.mel_basis.float(), magnitude)
+            log_mel_spec = torch.log(torch.clamp(mel_output, min=self.clamp))
+            return log_mel_spec
 
 
 class RMVPE0Predictor:
@@ -428,20 +451,30 @@ class RMVPE0Predictor:
 
     def __init__(self, model_path, device=None):
         self.resample_kernel = {}
+        self.device = device
+        self.is_tpu = is_tpu_device(device)
+        if self.is_tpu:
+            require_tpu()
         model = E2E(4, 1, (2, 2))
         ckpt = torch.load(model_path, map_location="cpu", weights_only=True)
         model.load_state_dict(ckpt)
         model.eval()
-        self.model = model
-        self.resample_kernel = {}
-        self.device = device
+        self.model = model.float()
+        mel_device = "cpu" if self.is_tpu else device
         self.mel_extractor = MelSpectrogram(
             N_MELS, 16000, 1024, 160, None, 30, 8000
-        ).to(device)
-        self.model = self.model.to(device)
+        ).float().to(mel_device)
+        if self.is_tpu:
+            # Keep STFT/mel and BiGRU head on CPU; run the 2D DeepUnet + CNN on TPU.
+            self.model.unet = self.model.unet.to(device)
+            self.model.cnn = self.model.cnn.to(device)
+            self.model.fc = self.model.fc.to("cpu")
+        else:
+            self.model = self.model.to(device)
         cents_mapping = 20 * np.arange(N_CLASS) + 1997.3794084376191
         self.cents_mapping = np.pad(cents_mapping, (4, 4))
-        self._decode_offsets = torch.arange(-4, 5, device=device, dtype=torch.long)
+        decode_device = "cpu" if self.is_tpu else device
+        self._decode_offsets = torch.arange(-4, 5, device=decode_device, dtype=torch.long)
 
     def mel2hidden(self, mel, chunk_size=32000, network=None):
         """
@@ -450,37 +483,50 @@ class RMVPE0Predictor:
         Args:
             mel (torch.Tensor): Mel-spectrogram features.
         """
-        with torch.no_grad():
-            mel = mel.to(dtype=next(self.model.parameters()).dtype)
+        dev_type = (
+            torch.device(self.device).type
+            if self.device is not None
+            else mel.device.type
+        )
+        with torch.no_grad(), torch.amp.autocast(device_type=dev_type, enabled=False):
+            mel = mel.to(dtype=next(self.model.unet.parameters()).dtype)
             n_frames = mel.shape[-1]
-            # print('n_frames', n_frames)
-            # print('mel shape before padding', mel.shape)
-            mel = F.pad(
-                mel, (0, 32 * ((n_frames - 1) // 32 + 1) - n_frames), mode="reflect"
-            )
-            # print('mel shape after padding', mel.shape)
+            pad_len = 32 * ((n_frames - 1) // 32 + 1) - n_frames
+            if pad_len > 0:
+                pad_mode = "reflect" if pad_len < n_frames else "replicate"
+                mel = F.pad(mel, (0, pad_len), mode=pad_mode)
 
             output_chunks = []
             pad_frames = mel.shape[-1]
             for start in range(0, pad_frames, chunk_size):
-                # print('chunk @', start)
                 end = min(start + chunk_size, pad_frames)
                 mel_chunk = mel[..., start:end]
                 assert (
                     mel_chunk.shape[-1] % 32 == 0
                 ), "chunk_size must be divisible by 32"
-                # print(' before padding', mel_chunk.shape)
-                # mel_chunk = F.pad(mel_chunk, (320, 320), mode="reflect")
-                # print(' after padding', mel_chunk.shape)
-
-                out_chunk = (self.model if network is None else network)(mel_chunk)
-                # print(' result chunk', out_chunk.shape)
-                # out_chunk = out_chunk[:, 320:-320, :]
-                # print(' trimmed chunk', out_chunk.shape)
+                if self.is_tpu and network is None:
+                    c_frames = mel_chunk.shape[-1]
+                    bucket_frames = max(512, ((c_frames + 511) // 512) * 512)
+                    if bucket_frames > c_frames:
+                        mel_chunk = F.pad(mel_chunk, (0, bucket_frames - c_frames))
+                    mask = torch.zeros(
+                        (mel_chunk.shape[0], 1, bucket_frames, 1), dtype=torch.float32
+                    )
+                    mask[:, :, :c_frames, :] = 1.0
+                    mel_tpu = mel_chunk.to(self.device).transpose(-1, -2).unsqueeze(1)
+                    mask_tpu = mask.to(self.device)
+                    x = self.model.cnn(self.model.unet(mel_tpu, mask=mask_tpu)) * mask_tpu
+                    x = x.transpose(1, 2).flatten(-2)
+                    x_cpu = x.float().cpu()[:, :c_frames, :]
+                    with torch.amp.autocast(device_type="cpu", enabled=False):
+                        out_chunk = self.model.fc(x_cpu)
+                else:
+                    if self.device is not None and mel_chunk.device != torch.device(self.device):
+                        mel_chunk = mel_chunk.to(self.device)
+                    out_chunk = (self.model if network is None else network)(mel_chunk)
                 output_chunks.append(out_chunk)
 
             hidden = torch.cat(output_chunks, dim=1)
-        # print('output', hidden[:, :n_frames].shape)
         return hidden[:, :n_frames]
 
     def decode(self, hidden, thred=0.03, center=None):
@@ -504,8 +550,10 @@ class RMVPE0Predictor:
             audio (np.ndarray): Audio signal.
             thred (float, optional): Threshold for salience. Defaults to 0.03.
         """
-        audio = torch.as_tensor(audio, device=self.device, dtype=torch.float32).unsqueeze(0)
-        with torch.autocast("cuda", enabled=False):
+        mel_device = "cpu" if self.is_tpu and mel_network is None else self.device
+        audio = torch.as_tensor(audio, device=mel_device, dtype=torch.float32).unsqueeze(0)
+        mel_dev_type = torch.device(mel_device).type if mel_device is not None else "cpu"
+        with torch.amp.autocast(device_type=mel_dev_type, enabled=False):
             mel = (self.mel_extractor if mel_network is None else mel_network)(audio)
         hidden = self.mel2hidden(mel, network=network)
         hidden = hidden.squeeze(0).float().cpu().numpy()
@@ -549,6 +597,82 @@ class RMVPE0Predictor:
             results.append(f0)
         return results
 
+    def infer_from_audio_batch_tpu(
+        self, audios, thred=0.03, batch_size=8, bucket_step=512
+    ):
+        """
+        Fixed-shape batched FP32 pitch extraction for TPU with exact 32-frame
+        boundary masking through DeepUnet + CNN on TPU and BiGRU head on CPU.
+        """
+        if not audios:
+            return []
+        batch_size = max(1, int(batch_size))
+        unet_device = next(self.model.unet.parameters()).device
+        fc_device = next(self.model.fc.parameters()).device
+        mel_device = self.mel_extractor.mel_basis.device
+        results = [None] * len(audios)
+
+        buckets = {}
+        with torch.no_grad(), torch.amp.autocast(device_type=mel_device.type, enabled=False):
+            for orig_idx, audio in enumerate(audios):
+                audio_t = torch.as_tensor(
+                    audio, device=mel_device, dtype=torch.float32
+                ).unsqueeze(0)
+                mel = self.mel_extractor(audio_t).float()
+                n_frames = mel.shape[-1]
+                pad_len = 32 * ((n_frames - 1) // 32 + 1) - n_frames
+                if pad_len > 0:
+                    pad_mode = "reflect" if pad_len < n_frames else "replicate"
+                    mel = F.pad(mel, (0, pad_len), mode=pad_mode)
+                c_frames = mel.shape[-1]
+                bucket_frames = max(
+                    bucket_step,
+                    ((c_frames + bucket_step - 1) // bucket_step) * bucket_step,
+                )
+                buckets.setdefault(bucket_frames, []).append(
+                    (orig_idx, n_frames, c_frames, mel)
+                )
+
+        for bucket_frames, items in buckets.items():
+            for start in range(0, len(items), batch_size):
+                chunk = items[start : start + batch_size]
+                valid_count = len(chunk)
+                padded_mels = []
+                mask = torch.zeros(
+                    (batch_size, 1, bucket_frames, 1), dtype=torch.float32
+                )
+                for idx in range(batch_size):
+                    if idx < valid_count:
+                        _, _, c_f, m = chunk[idx]
+                        if bucket_frames > c_f:
+                            m = F.pad(m, (0, bucket_frames - c_f))
+                        padded_mels.append(m)
+                        mask[idx, :, :c_f, :] = 1.0
+                    else:
+                        padded_mels.append(
+                            torch.zeros((1, N_MELS, bucket_frames), dtype=torch.float32)
+                        )
+
+                mel_batch = torch.cat(padded_mels, dim=0)
+                with torch.no_grad(), torch.amp.autocast(
+                    device_type=unet_device.type, enabled=False
+                ):
+                    mel_dev = mel_batch.to(unet_device).transpose(-1, -2).unsqueeze(1)
+                    mask_dev = mask.to(unet_device)
+                    x = self.model.cnn(self.model.unet(mel_dev, mask=mask_dev)) * mask_dev
+                    x = x.transpose(1, 2).flatten(-2)
+                    x_fc = x.float().to(fc_device)
+
+                with torch.no_grad(), torch.amp.autocast(
+                    device_type=fc_device.type, enabled=False
+                ):
+                    for idx in range(valid_count):
+                        orig_idx, n_f, c_f, _ = chunk[idx]
+                        out = self.model.fc(x_fc[idx : idx + 1, :c_f, :])[:, :n_f]
+                        hidden = out.squeeze(0).float().cpu().numpy()
+                        results[orig_idx] = self.decode(hidden, thred=thred)
+        return results
+
     def infer_from_audio_batch(
         self, audios, thred=0.03, max_batch_size=32, max_batch_frames=12288
     ):
@@ -562,6 +686,10 @@ class RMVPE0Predictor:
         """
         if not audios:
             return []
+        if self.is_tpu:
+            return self.infer_from_audio_batch_tpu(
+                audios, thred=thred, batch_size=max_batch_size
+            )
         if len(audios) == 1:
             return [self.infer_from_audio(audios[0], thred=thred)]
 
@@ -573,13 +701,14 @@ class RMVPE0Predictor:
             by_wav_len.setdefault(arr.shape[0], []).append((index, arr))
 
         by_pad_frames = {}
+        mel_dev_type = torch.device(self.device).type if self.device is not None else "cpu"
         with torch.no_grad():
             for wav_len, group in by_wav_len.items():
                 stacked = np.stack([arr for _, arr in group], axis=0)
                 wav_tensor = torch.from_numpy(stacked).to(
                     device=self.device, dtype=torch.float32
                 )
-                with torch.autocast("cuda", enabled=False):
+                with torch.amp.autocast(device_type=mel_dev_type, enabled=False):
                     mels = self.mel_extractor(wav_tensor)
                 n_frames = mels.shape[-1]
                 pad_right = 32 * ((n_frames - 1) // 32 + 1) - n_frames

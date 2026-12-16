@@ -75,16 +75,34 @@ create_venv() {
     echo
 }
 
+is_tpu() {
+    if [ "${PJRT_DEVICE:-}" = "TPU" ] || [ "${PJRT_DEVICE:-}" = "tpu" ]; then
+        return 0
+    fi
+    if [ -n "${TPU_NAME:-}${COLAB_TPU_ADDR:-}${TPU_ACCELERATOR_TYPE:-}${TPU_CHIPS_PER_HOST_BOUNDS:-}${TPU_WORKER_ID:-}${KAGGLE_TPU_NAME:-}${ACCELERATOR_TYPE:-}" ]; then
+        return 0
+    fi
+    compgen -G "/dev/accel*" >/dev/null 2>&1 || compgen -G "/dev/vfio/[0-9]*" >/dev/null 2>&1
+}
+
 install_dependencies() {
-    echo "Installing dependencies (PyTorch backend: $TORCH_BACKEND)..."
-    "$UV_BIN" pip install \
-        --python "$ENV_DIR/bin/python" \
-        --torch-backend="$TORCH_BACKEND" \
-        -r "$INSTALL_DIR/requirements.txt"
-    "$UV_BIN" pip install \
-        --python "$ENV_DIR/bin/python" \
-        --no-deps \
-        swift-f0==0.3.0
+    if is_tpu; then
+        echo "TPU detected. Installing TorchTPU dependencies..."
+        "$UV_BIN" pip install \
+            --python "$ENV_DIR/bin/python" \
+            --index-strategy unsafe-best-match \
+            -r "$INSTALL_DIR/requirements-tpu.txt"
+    else
+        echo "Installing dependencies (PyTorch backend: $TORCH_BACKEND)..."
+        "$UV_BIN" pip install \
+            --python "$ENV_DIR/bin/python" \
+            --torch-backend="$TORCH_BACKEND" \
+            -r "$INSTALL_DIR/requirements.txt"
+        "$UV_BIN" pip install \
+            --python "$ENV_DIR/bin/python" \
+            --no-deps \
+            swift-f0==0.3.0
+    fi
     echo "Dependencies installation complete."
     echo
 }

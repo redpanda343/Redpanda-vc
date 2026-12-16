@@ -2,6 +2,8 @@ import torch
 import json
 import os
 
+from shared.tpu import tpu_available
+
 version_config_paths = [
     os.path.join("v1", "40k.json"),
     os.path.join("48000.json"),
@@ -88,6 +90,8 @@ def get_gpu_info():
             gpu_infos.append(f"{i}: {gpu_name} ({mem} GB)")
     if len(gpu_infos) > 0:
         gpu_info = "\n".join(gpu_infos)
+    elif tpu_available():
+        gpu_info = "TPU (TorchTPU)"
     else:
         gpu_info = "Unfortunately, there is no compatible GPU available to support your training."
     return gpu_info
@@ -97,5 +101,7 @@ def get_number_of_gpus():
     if torch.cuda.is_available():
         num_gpus = torch.cuda.device_count()
         return "-".join(map(str, range(num_gpus)))
+    elif tpu_available():
+        return "tpu"
     else:
         return "-"
