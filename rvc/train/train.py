@@ -1310,6 +1310,10 @@ class Trainer:
             checkpointing=args.checkpointing,
             randomized=randomized,
         )
+        if args.vocoder == "HiFi-GAN" and not last_g and args.pretrained_g in ("", "None"):
+            # A near-zero source gain can suppress F0 and leave a 100 Hz frame-rate buzz.
+            # Seed only the gain. The bias keeps its normal initialization and both train.
+            torch.nn.init.constant_(net_g.dec.m_source.l_linear.weight, -0.8)
         if spk_dim < config.model.spk_embed_dim:
             net_g.emb_g = torch.nn.Embedding.from_pretrained(
                 net_g.emb_g.weight[:spk_dim].detach().clone(), freeze=False

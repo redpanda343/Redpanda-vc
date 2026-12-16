@@ -11,6 +11,10 @@ A fork of [Applio](https://github.com/IAHispano/Applio) for training RVC voice m
 - **Desktop GUI:** launch with `run-realtime-gui.bat`.
 - **WebUI:** supports multiple GPUs via isolated workers (`Automatic` assigns each stream to an available GPU) and uses binary WebSockets (including with `--share`, with HTTP fallback).
 
+## Training from scratch
+
+New HiFi-GAN generators start with a trainable NSF source gain of `-0.8` to keep the pitch signal strong at initialization. Pretrained and resumed generators keep their saved gain, even when you reset the optimizer.
+
 ## Multi-GPU training
 
 - Set **GPU Number** under **Training → Advanced Settings** (e.g. `0-1`). Batch size and duration limits apply **per GPU**.

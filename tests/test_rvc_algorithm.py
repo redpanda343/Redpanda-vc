@@ -2,8 +2,10 @@
 
 import json
 import math
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 
@@ -12,11 +14,50 @@ from rvc.algorithm.discriminators import DiscriminatorP, DiscriminatorS
 from rvc.algorithm.encoders import PosteriorEncoder
 from rvc.train.losses import feature_loss, kl_loss
 from rvc.train.mel_processing import spec_to_mel_torch, spectrogram_torch
-from rvc.train.train import build_optimizer_param_groups, parse_arguments
-from rvc.train.utils import _adapt_optimizer_state
+from rvc.train.train import Trainer, build_optimizer_param_groups, parse_arguments
+from rvc.train.utils import HParams, _adapt_optimizer_state
 
 
 class RVCAlgorithmTests(unittest.TestCase):
+    def test_nsf_gain_only_initialized_for_scratch_generators(self):
+        args = parse_arguments([
+            "--model-name", "test", "--sample-rate", "40000", "--total-steps", "1",
+            "--benchmark",
+        ])
+        cfg = HParams(**json.loads(Path("rvc/configs/40000.json").read_text()))
+        cfg.model.hidden_channels = cfg.model.inter_channels = 8
+        cfg.model.filter_channels = cfg.model.upsample_initial_channel = 32
+        cfg.model.spk_embed_dim = 1
+
+        def build(pretrained="", resume=None):
+            args.pretrained_g = pretrained
+            torch.random.default_generator.manual_seed(cfg.train.seed)
+            trainer = Trainer(0, 1, args, cfg, torch.device("cpu"))
+            trainer.build_models(resume)
+            return trainer.generator().dec.m_source.l_linear
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            torch.random.fork_rng(devices=[]),
+            patch(
+                "rvc.algorithm.discriminators.MultiPeriodDiscriminator",
+                return_value=torch.nn.Linear(1, 1),
+            ),
+        ):
+            args.experiment_dir = directory
+            (Path(directory) / "model_info.json").write_text('{"speakers_id": 1}')
+            checkpoint = Path(directory) / "G_1.pth"
+            torch.save({"model": {"emb_g.weight": torch.zeros(1, 256)}}, checkpoint)
+            pretrained = build(pretrained=str(checkpoint))
+            resumed = build(resume=checkpoint)
+            torch.testing.assert_close(resumed.weight, pretrained.weight)
+            self.assertNotAlmostEqual(pretrained.weight.item(), -0.8)
+            for path in ("", "None"):
+                fresh = build(pretrained=path)
+                self.assertAlmostEqual(fresh.weight.item(), -0.8)
+                self.assertTrue(fresh.weight.requires_grad)
+                torch.testing.assert_close(fresh.bias, pretrained.bias)
+
     def test_discriminators_receive_raw_waveform(self):
         wave = torch.full((1, 1, 257), 0.25)
         for disc in (DiscriminatorS(), DiscriminatorP(3)):
