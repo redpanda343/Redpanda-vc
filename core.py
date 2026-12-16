@@ -13,6 +13,7 @@ now_dir = os.getcwd()
 sys.path.append(now_dir)
 
 from shared.platform import migrate_models_folder
+from shared.preprocess.constants import NORMALIZATION_MODES
 
 migrate_models_folder(now_dir)
 
@@ -1431,9 +1432,10 @@ def batch_infer(**kwargs):
 )
 @click.option(
     "--normalization-mode",
-    type=click.Choice(["chunk", "none", "pre", "post"]),
+    type=click.Choice(NORMALIZATION_MODES),
     default="chunk",
-    help="Normalization mode.",
+    show_default=True,
+    help="Use 'chunk' for RVC normalization or 'bigvgan' to scale each slice to a peak of 0.95.",
 )
 @click.option(
     "--dataset-format",

@@ -20,6 +20,7 @@ from rvc.configs.config import (
     is_tpu_host,
     max_vram_gpu,
 )
+from shared.preprocess.constants import NORMALIZATION_MODES
 from shared.tpu import DEFAULT_TPU_PAD_TO_FRAMES, is_tpu_spec
 from shared.utils import format_title
 from tabs.settings.sections.restart import (
@@ -551,9 +552,12 @@ def rvc_train_tab():
                 normalization_mode = gr.Radio(
                     label=i18n("Normalization mode"),
                     info=i18n(
-                        "Audio normalization: Select 'chunk' to normalize each slice the way RVC WebUI does, 'none' if the files are already normalized, 'pre' to normalize the entire input file at once, or 'post' to normalize each slice to the peak of the voiced audio."
+                        "Use 'chunk' for RVC normalization or 'bigvgan' to scale each slice "
+                        "to a peak of 0.95. Choose 'none' for already normalized files, "
+                        "'pre' to normalize the whole input file, or 'post' to set the "
+                        "gain from the loudest voiced sample."
                     ),
-                    choices=["chunk", "none", "pre", "post"],
+                    choices=list(NORMALIZATION_MODES),
                     value="chunk",
                     interactive=True,
                     visible=True,

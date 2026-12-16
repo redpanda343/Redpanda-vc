@@ -14,6 +14,7 @@ from shared.preprocess.audio import (
 )
 from shared.preprocess.constants import (
     ALPHA,
+    BIGVGAN_PEAK,
     MAX_AMPLITUDE,
     MINIMUM_OUTPUT_AUDIO_SECONDS,
     OVERLAP,
@@ -72,10 +73,12 @@ class PreProcess:
         self.gt_wavs_dir = os.path.join(exp_dir, "sliced_audios")
         os.makedirs(self.gt_wavs_dir, exist_ok=True)
 
-    def _normalize_audio(self, audio: np.ndarray):
+    def _normalize_audio(self, audio: np.ndarray, mode: str = "chunk"):
         tmp_max = np.abs(audio).max() if audio.size else 0.0
         if not np.isfinite(tmp_max) or tmp_max <= 0 or tmp_max > 2.5:
             return None
+        if mode == "bigvgan":
+            return audio / tmp_max * BIGVGAN_PEAK
         return (audio / tmp_max * (MAX_AMPLITUDE * ALPHA)) + (1 - ALPHA) * audio
 
     @staticmethod
@@ -112,9 +115,9 @@ class PreProcess:
         normalization_gain: float = 1.0,
         writer: BoundedAudioWriter | None = None,
     ):
-        if normalized_audio is not None and normalization_mode == "chunk":
-            normalized_audio = self._normalize_audio(normalized_audio)
-        if normalized_audio is not None and normalization_mode == "post":
+        if normalized_audio is not None and normalization_mode in ("chunk", "bigvgan"):
+            normalized_audio = self._normalize_audio(normalized_audio, normalization_mode)
+        elif normalized_audio is not None and normalization_mode == "post":
             normalized_audio = self._peak_normalize_audio(
                 normalized_audio, normalization_gain
             )
@@ -152,19 +155,15 @@ class PreProcess:
         with BoundedAudioWriter(self.audio_write_workers) as writer:
             i = 0
             while i < len(audio):
-                chunk = audio[i : i + chunk_length]
-                if normalization_mode == "chunk":
-                    chunk = self._normalize_audio(chunk)
-                elif normalization_mode == "post":
-                    chunk = self._peak_normalize_audio(chunk, normalization_gain)
-                if chunk is not None:
-                    writer.submit(
-                        self.gt_wavs_dir,
-                        f"{sid}_{idx0}_{i // (chunk_length - overlap_length)}",
-                        self.sr,
-                        chunk,
-                        self.dataset_format,
-                    )
+                self.process_audio_segment(
+                    audio[i : i + chunk_length],
+                    sid,
+                    idx0,
+                    i // (chunk_length - overlap_length),
+                    normalization_mode,
+                    normalization_gain,
+                    writer,
+                )
                 i += chunk_length - overlap_length
         return writer.skipped_short
 
