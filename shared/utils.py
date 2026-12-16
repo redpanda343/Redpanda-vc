@@ -20,7 +20,7 @@ import logging
 import warnings
 
 from shared.file_hash import cached_sha256, sha256 as _sha256
-from shared.tpu import is_tpu_device
+from shared.tpu import autocast_context, is_tpu_device
 
 # Remove this to see warnings about transformers models
 warnings.filterwarnings("ignore")
@@ -188,9 +188,7 @@ def _download_file(url, destination_path, expected_sha256=None):
 
 
 def extract_embedding_features(model, source, version):
-    import torch
-
-    with torch.amp.autocast(device_type=source.device.type, enabled=False):
+    with autocast_context(source.device.type, enabled=False):
         source = source.float()
         if version == "v1":
             output = model(
@@ -218,7 +216,7 @@ def extract_embedding_features_tpu(model, source, orig_len, orig_frames, version
     if version not in {"v1", "v2"}:
         raise ValueError(f"Unsupported RVC version: {version}")
 
-    with torch.amp.autocast(device_type=source.device.type, enabled=False):
+    with autocast_context(source.device.type, enabled=False):
         source = source.float()
         device = source.device
         dtype = torch.float32

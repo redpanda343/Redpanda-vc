@@ -110,10 +110,19 @@ class TPUExtractionTests(unittest.TestCase):
 
     @unittest.skipUnless(os.path.isfile(CONTENTVEC_BIN), "ContentVec weights not present")
     def test_contentvec_tpu_batch_matches_single_clip(self):
-        # Mix lengths across two 64000-sample buckets and partial batches (batch_size=2).
-        clips = _make_sine_clips([11234, 29100, 48777, 71321])
+        # Mix lengths across two 64000-sample buckets, edge lengths (1 frame, silence,
+        # exact bucket boundary), and partial batches (batch_size=2).
+        clips = _make_sine_clips([400, 11234, 29100, 64000, 71321]) + [
+            np.zeros(16000, dtype=np.float32)
+        ]
         for version in ("v2", "v1"):
             model = load_embedding("contentvec", version).to("cpu").float().eval()
+            conv = model.encoder.pos_conv_embed.conv
+            plist = conv.parametrizations.weight
+            w_native = plist[0].forward(plist.original0, plist.original1)
+            w_tpu = _weight_norm_forward_tpu(plist.original1, plist.original0, plist[0].dim)
+            torch.testing.assert_close(w_tpu, w_native, atol=1e-5, rtol=1e-5)
+
             with torch.no_grad():
                 expected = [
                     extract_embedding_features(
@@ -148,9 +157,11 @@ class TPUExtractionTests(unittest.TestCase):
 
     @unittest.skipUnless(os.path.isfile(RMVPE_PT), "RMVPE weights not present")
     def test_rmvpe_tpu_batch_matches_single_clip(self):
-        # Mix lengths below and above one 512-frame bucket (512 * 160 = 81920 samples)
-        # with a partial tail batch (3 clips with batch_size=2).
-        clips = _make_sine_clips([18500, 44320, 91200])
+        # Mix ultra-short (<32 frames -> replicate pad), silence, and lengths below/above
+        # one 512-frame bucket (512 * 160 = 81920 samples) with a partial tail batch.
+        clips = _make_sine_clips([1600, 18500, 44320, 91200]) + [
+            np.zeros(16000, dtype=np.float32)
+        ]
         predictor = RMVPE0Predictor(RMVPE_PT, device="cpu")
         expected = [predictor.infer_from_audio(clip, thred=0.03) for clip in clips]
         actual = predictor.infer_from_audio_batch_tpu(
@@ -166,6 +177,50 @@ class TPUExtractionTests(unittest.TestCase):
                 rtol=1e-4,
                 err_msg=f"RMVPE F0 parity mismatch for clip {idx}",
             )
+
+    @unittest.skipUnless(os.path.isfile(RMVPE_PT), "RMVPE weights not present")
+    def test_rmvpe_tpu_batch_matches_chunked_mel2hidden(self):
+        # Verify multi-chunk parity when padded mel length exceeds chunk_size.
+        clips = _make_sine_clips([96000, 24000])
+        predictor = RMVPE0Predictor(RMVPE_PT, device="cpu")
+        expected = []
+        with torch.no_grad():
+            for clip in clips:
+                mel = predictor.mel_extractor(
+                    torch.as_tensor(clip, dtype=torch.float32).unsqueeze(0)
+                )
+                hidden = predictor.mel2hidden(mel, chunk_size=256).squeeze(0).numpy()
+                expected.append(predictor.decode(hidden, thred=0.03))
+        actual = predictor.infer_from_audio_batch_tpu(
+            clips, thred=0.03, batch_size=2, bucket_step=256, chunk_size=256
+        )
+        self.assertEqual(len(actual), len(expected))
+        for idx, (act, exp) in enumerate(zip(actual, expected)):
+            self.assertEqual(act.shape, exp.shape, f"Shape mismatch for clip {idx}")
+            np.testing.assert_allclose(
+                act,
+                exp,
+                atol=1e-3,
+                rtol=1e-4,
+                err_msg=f"RMVPE chunked parity mismatch for clip {idx}",
+            )
+
+    @unittest.skipUnless(
+        os.path.isfile(CONTENTVEC_BIN) and os.path.isfile(RMVPE_PT),
+        "Model weights not present",
+    )
+    def test_extraction_safe_when_amp_autocast_unavailable(self):
+        clip = _make_sine_clips([16000])[0]
+        model = load_embedding("contentvec", "v2").to("cpu").float().eval()
+        predictor = RMVPE0Predictor(RMVPE_PT, device="cpu")
+        with patch.object(torch.amp, "is_autocast_available", return_value=False):
+            emb = extract_embedding_features_batch_tpu(
+                model, [clip], version="v2", device=torch.device("cpu"), batch_size=1
+            )
+            f0 = predictor.infer_from_audio_batch_tpu([clip], thred=0.03, batch_size=1)
+        self.assertEqual(emb[0].shape[1], 768)
+        self.assertTrue(np.isfinite(emb[0]).all())
+        self.assertTrue(np.isfinite(f0[0]).all())
 
 
 if __name__ == "__main__":

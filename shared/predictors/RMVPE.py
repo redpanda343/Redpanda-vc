@@ -6,7 +6,7 @@ import numpy as np
 from librosa.filters import mel
 from typing import List
 
-from shared.tpu import is_tpu_device, require_tpu
+from shared.tpu import autocast_context, is_tpu_device, require_tpu
 
 N_MELS = 128
 N_CLASS = 360
@@ -407,7 +407,7 @@ class MelSpectrogram(torch.nn.Module):
         self.clamp = clamp
 
     def forward(self, audio, keyshift=0, speed=1, center=True):
-        with torch.amp.autocast(device_type=audio.device.type, enabled=False):
+        with autocast_context(audio.device.type, enabled=False):
             audio = audio.float()
             factor = 2 ** (keyshift / 12)
             n_fft_new = int(np.round(self.n_fft * factor))
@@ -488,7 +488,7 @@ class RMVPE0Predictor:
             if self.device is not None
             else mel.device.type
         )
-        with torch.no_grad(), torch.amp.autocast(device_type=dev_type, enabled=False):
+        with torch.no_grad(), autocast_context(dev_type, enabled=False):
             mel = mel.to(dtype=next(self.model.unet.parameters()).dtype)
             n_frames = mel.shape[-1]
             pad_len = 32 * ((n_frames - 1) // 32 + 1) - n_frames
@@ -518,7 +518,7 @@ class RMVPE0Predictor:
                     x = self.model.cnn(self.model.unet(mel_tpu, mask=mask_tpu)) * mask_tpu
                     x = x.transpose(1, 2).flatten(-2)
                     x_cpu = x.float().cpu()[:, :c_frames, :]
-                    with torch.amp.autocast(device_type="cpu", enabled=False):
+                    with autocast_context("cpu", enabled=False):
                         out_chunk = self.model.fc(x_cpu)
                 else:
                     if self.device is not None and mel_chunk.device != torch.device(self.device):
@@ -553,7 +553,7 @@ class RMVPE0Predictor:
         mel_device = "cpu" if self.is_tpu and mel_network is None else self.device
         audio = torch.as_tensor(audio, device=mel_device, dtype=torch.float32).unsqueeze(0)
         mel_dev_type = torch.device(mel_device).type if mel_device is not None else "cpu"
-        with torch.amp.autocast(device_type=mel_dev_type, enabled=False):
+        with autocast_context(mel_dev_type, enabled=False):
             mel = (self.mel_extractor if mel_network is None else mel_network)(audio)
         hidden = self.mel2hidden(mel, network=network)
         hidden = hidden.squeeze(0).float().cpu().numpy()
@@ -598,22 +598,26 @@ class RMVPE0Predictor:
         return results
 
     def infer_from_audio_batch_tpu(
-        self, audios, thred=0.03, batch_size=8, bucket_step=512
+        self, audios, thred=0.03, batch_size=8, bucket_step=512, chunk_size=32000
     ):
         """
         Fixed-shape batched FP32 pitch extraction for TPU with exact 32-frame
         boundary masking through DeepUnet + CNN on TPU and BiGRU head on CPU.
+        Matches `infer_from_audio` / `mel2hidden`, including `chunk_size` splitting.
         """
         if not audios:
             return []
+        assert chunk_size % 32 == 0, "chunk_size must be divisible by 32"
         batch_size = max(1, int(batch_size))
         unet_device = next(self.model.unet.parameters()).device
         fc_device = next(self.model.fc.parameters()).device
         mel_device = self.mel_extractor.mel_basis.device
         results = [None] * len(audios)
+        clip_n_frames = [0] * len(audios)
+        clip_chunks = [None] * len(audios)
 
         buckets = {}
-        with torch.no_grad(), torch.amp.autocast(device_type=mel_device.type, enabled=False):
+        with torch.no_grad(), autocast_context(mel_device.type, enabled=False):
             for orig_idx, audio in enumerate(audios):
                 audio_t = torch.as_tensor(
                     audio, device=mel_device, dtype=torch.float32
@@ -624,14 +628,21 @@ class RMVPE0Predictor:
                 if pad_len > 0:
                     pad_mode = "reflect" if pad_len < n_frames else "replicate"
                     mel = F.pad(mel, (0, pad_len), mode=pad_mode)
-                c_frames = mel.shape[-1]
-                bucket_frames = max(
-                    bucket_step,
-                    ((c_frames + bucket_step - 1) // bucket_step) * bucket_step,
-                )
-                buckets.setdefault(bucket_frames, []).append(
-                    (orig_idx, n_frames, c_frames, mel)
-                )
+                pad_frames = mel.shape[-1]
+                num_chunks = (pad_frames + chunk_size - 1) // chunk_size
+                clip_n_frames[orig_idx] = n_frames
+                clip_chunks[orig_idx] = [None] * num_chunks
+                for chunk_idx, start in enumerate(range(0, pad_frames, chunk_size)):
+                    end = min(start + chunk_size, pad_frames)
+                    mel_chunk = mel[..., start:end]
+                    c_frames = mel_chunk.shape[-1]
+                    bucket_frames = max(
+                        bucket_step,
+                        ((c_frames + bucket_step - 1) // bucket_step) * bucket_step,
+                    )
+                    buckets.setdefault(bucket_frames, []).append(
+                        (orig_idx, chunk_idx, c_frames, mel_chunk)
+                    )
 
         for bucket_frames, items in buckets.items():
             for start in range(0, len(items), batch_size):
@@ -650,12 +661,16 @@ class RMVPE0Predictor:
                         mask[idx, :, :c_f, :] = 1.0
                     else:
                         padded_mels.append(
-                            torch.zeros((1, N_MELS, bucket_frames), dtype=torch.float32)
+                            torch.zeros(
+                                (1, N_MELS, bucket_frames),
+                                dtype=torch.float32,
+                                device=mel_device,
+                            )
                         )
 
                 mel_batch = torch.cat(padded_mels, dim=0)
-                with torch.no_grad(), torch.amp.autocast(
-                    device_type=unet_device.type, enabled=False
+                with torch.no_grad(), autocast_context(
+                    unet_device.type, enabled=False
                 ):
                     mel_dev = mel_batch.to(unet_device).transpose(-1, -2).unsqueeze(1)
                     mask_dev = mask.to(unet_device)
@@ -663,14 +678,24 @@ class RMVPE0Predictor:
                     x = x.transpose(1, 2).flatten(-2)
                     x_fc = x.float().to(fc_device)
 
-                with torch.no_grad(), torch.amp.autocast(
-                    device_type=fc_device.type, enabled=False
+                with torch.no_grad(), autocast_context(
+                    fc_device.type, enabled=False
                 ):
                     for idx in range(valid_count):
-                        orig_idx, n_f, c_f, _ = chunk[idx]
-                        out = self.model.fc(x_fc[idx : idx + 1, :c_f, :])[:, :n_f]
-                        hidden = out.squeeze(0).float().cpu().numpy()
-                        results[orig_idx] = self.decode(hidden, thred=thred)
+                        orig_idx, chunk_idx, c_f, _ = chunk[idx]
+                        clip_chunks[orig_idx][chunk_idx] = self.model.fc(
+                            x_fc[idx : idx + 1, :c_f, :]
+                        )
+
+        for orig_idx in range(len(audios)):
+            hidden = (
+                torch.cat(clip_chunks[orig_idx], dim=1)[:, : clip_n_frames[orig_idx]]
+                .squeeze(0)
+                .float()
+                .cpu()
+                .numpy()
+            )
+            results[orig_idx] = self.decode(hidden, thred=thred)
         return results
 
     def infer_from_audio_batch(
@@ -708,12 +733,13 @@ class RMVPE0Predictor:
                 wav_tensor = torch.from_numpy(stacked).to(
                     device=self.device, dtype=torch.float32
                 )
-                with torch.amp.autocast(device_type=mel_dev_type, enabled=False):
+                with autocast_context(mel_dev_type, enabled=False):
                     mels = self.mel_extractor(wav_tensor)
                 n_frames = mels.shape[-1]
                 pad_right = 32 * ((n_frames - 1) // 32 + 1) - n_frames
                 if pad_right > 0:
-                    mels = F.pad(mels, (0, pad_right), mode="reflect")
+                    pad_mode = "reflect" if pad_right < n_frames else "replicate"
+                    mels = F.pad(mels, (0, pad_right), mode=pad_mode)
                 pad_frames = mels.shape[-1]
                 bucket = by_pad_frames.setdefault(pad_frames, [])
                 for j, (orig_idx, _) in enumerate(group):
