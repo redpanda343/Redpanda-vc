@@ -38,8 +38,13 @@ class Encoder(torch.nn.Module):
         self.n_layers = n_layers
         self.drop = torch.nn.Dropout(p_dropout)
 
-        self.attn_layers = torch.nn.ModuleList(
-            [
+        self.attn_layers = torch.nn.ModuleList()
+        self.norm_layers_1 = torch.nn.ModuleList()
+        self.ffn_layers = torch.nn.ModuleList()
+        self.norm_layers_2 = torch.nn.ModuleList()
+        # Match the reference RNG order when training from a fixed seed.
+        for _ in range(n_layers):
+            self.attn_layers.append(
                 MultiHeadAttention(
                     hidden_channels,
                     hidden_channels,
@@ -47,14 +52,9 @@ class Encoder(torch.nn.Module):
                     p_dropout=p_dropout,
                     window_size=window_size,
                 )
-                for _ in range(n_layers)
-            ]
-        )
-        self.norm_layers_1 = torch.nn.ModuleList(
-            [LayerNorm(hidden_channels) for _ in range(n_layers)]
-        )
-        self.ffn_layers = torch.nn.ModuleList(
-            [
+            )
+            self.norm_layers_1.append(LayerNorm(hidden_channels))
+            self.ffn_layers.append(
                 FFN(
                     hidden_channels,
                     hidden_channels,
@@ -62,15 +62,11 @@ class Encoder(torch.nn.Module):
                     kernel_size,
                     p_dropout=p_dropout,
                 )
-                for _ in range(n_layers)
-            ]
-        )
-        self.norm_layers_2 = torch.nn.ModuleList(
-            [LayerNorm(hidden_channels) for _ in range(n_layers)]
-        )
+            )
+            self.norm_layers_2.append(LayerNorm(hidden_channels))
 
     def forward(self, x, x_mask):
-        attn_mask = x_mask.unsqueeze(2)
+        attn_mask = x_mask.unsqueeze(2) * x_mask.unsqueeze(-1)
         x = x * x_mask
 
         for i in range(self.n_layers):
@@ -198,14 +194,7 @@ class PosteriorEncoder(torch.nn.Module):
         stats = self.proj(x) * x_mask
         m, logs = torch.split(stats, self.out_channels, dim=1)
 
-        with torch.autocast(x.device.type, enabled=False):
-            logs_clamped = logs.float().clamp(min=-10.0, max=6.0)
-            z = m.float() + torch.randn_like(m, dtype=torch.float32) * torch.exp(
-                logs_clamped
-            )
-        logs = logs_clamped.to(m.dtype) * x_mask
-        z = z.to(m.dtype) * x_mask
-
+        z = (m + torch.randn_like(m) * torch.exp(logs)) * x_mask
         return z, m, logs, x_mask
 
     def remove_weight_norm(self):

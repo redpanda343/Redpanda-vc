@@ -10,19 +10,20 @@ def feature_loss(fmap_r, fmap_g):
         fmap_g (list of torch.Tensor): List of generated feature maps.
     """
     return 2 * sum(
-        torch.mean(torch.abs(rl - gl), dtype=torch.float32)
+        torch.mean(torch.abs(rl.detach().float() - gl.float()))
         for dr, dg in zip(fmap_r, fmap_g)
         for rl, gl in zip(dr, dg)
     )
 
 
-def discriminator_loss(disc_real_outputs, disc_generated_outputs):
+def discriminator_loss(disc_real_outputs, disc_generated_outputs, *, return_details=True):
     """
     Compute the discriminator loss for real and generated outputs.
 
     Args:
         disc_real_outputs (list of torch.Tensor): List of discriminator outputs for real samples.
         disc_generated_outputs (list of torch.Tensor): List of discriminator outputs for generated samples.
+        return_details (bool): Collect per-discriminator scalars when requested.
     """
     loss = 0
     r_losses = []
@@ -31,8 +32,9 @@ def discriminator_loss(disc_real_outputs, disc_generated_outputs):
         r_loss = torch.mean((1 - dr.float()) ** 2)
         g_loss = torch.mean(dg.float() ** 2)
 
-        # r_losses.append(r_loss.item())
-        # g_losses.append(g_loss.item())
+        if return_details:
+            r_losses.append(r_loss.item())
+            g_losses.append(g_loss.item())
         loss += r_loss + g_loss
 
     return loss, r_losses, g_losses
@@ -49,7 +51,7 @@ def generator_loss(disc_outputs):
     gen_losses = []
     for dg in disc_outputs:
         l = torch.mean((1 - dg.float()) ** 2)
-        # gen_losses.append(l.item())
+        gen_losses.append(l)
         loss += l
 
     return loss, gen_losses
@@ -74,20 +76,7 @@ def kl_loss(z_p, logs_q, m_p, logs_p, z_mask, frame_count=None):
         logs_p.float(),
         z_mask.float(),
     )
-    logs_p_safe = logs_p.clamp(min=-5.0)
-    logs_q_safe = logs_q.clamp(min=-10.0, max=6.0)
-    kl = (
-        logs_p_safe
-        - logs_q_safe
-        - 0.5
-        + 0.5 * ((z_p - m_p) ** 2) * torch.exp(-2 * logs_p_safe)
-    )
-    # Gently pull logs_p back above the floor if a large step pushes it too low.
-    kl = kl + 0.5 * torch.nn.functional.relu(-5.0 - logs_p).pow(2)
-    kl = (kl * z_mask).sum()
+    kl = logs_p - logs_q - 0.5
+    kl += 0.5 * ((z_p - m_p) ** 2) * torch.exp(-2.0 * logs_p)
     denom = z_mask.sum() if frame_count is None else frame_count
-    if isinstance(denom, torch.Tensor):
-        denom = denom.clamp(min=1.0)
-    else:
-        denom = max(float(denom), 1.0)
-    return kl / denom
+    return (kl * z_mask).sum() / denom

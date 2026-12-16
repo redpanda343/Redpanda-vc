@@ -648,10 +648,10 @@ def _build_train_command(
     checkpointing: bool = False,
     save_every_steps: int = 1000,
     version: str = "v2",
-    warmup_steps: int = 200,
+    warmup_steps: int = 0,
     lr_decay_steps: int = 0,
     max_batch_seconds: float = 0.0,
-    ema_decay: float = 0.999,
+    ema_decay: float = 0.0,
     lr_schedule: str = "exponential",
     lr_final_ratio: float = 0.1,
     reset_optimizer: bool = False,
@@ -799,10 +799,10 @@ def run_train_script(
     shutdown_check: bool = False,
     save_every_steps: int = 1000,
     version: str = "v2",
-    warmup_steps: int = 200,
+    warmup_steps: int = 0,
     lr_decay_steps: int = 0,
     max_batch_seconds: float = 0.0,
-    ema_decay: float = 0.999,
+    ema_decay: float = 0.0,
     lr_schedule: str = "exponential",
     lr_final_ratio: float = 0.1,
     reset_optimizer: bool = False,
@@ -910,10 +910,10 @@ def start_train_script(
     save_every_steps: int = 1000,
     version: str = "v2",
     generate_index: bool = False,
-    warmup_steps: int = 200,
+    warmup_steps: int = 0,
     lr_decay_steps: int = 0,
     max_batch_seconds: float = 0.0,
-    ema_decay: float = 0.999,
+    ema_decay: float = 0.0,
     lr_schedule: str = "exponential",
     lr_final_ratio: float = 0.1,
     reset_optimizer: bool = False,
@@ -1564,7 +1564,7 @@ def extract(**kwargs):
     help="RVC feature and model version.",
 )
 @click.option(
-    "--batch-size", type=click.IntRange(min=1), default=8, help="Training clips per GPU."
+    "--batch-size", type=click.IntRange(min=1), default=4, help="Training clips per GPU."
 )
 @click.option("--gpu", type=str, default="0", help="Training GPU indices, e.g. 0 or 0-1.")
 @click.option(
@@ -1605,7 +1605,7 @@ def extract(**kwargs):
 @click.option(
     "--warmup-steps",
     type=click.IntRange(min=0),
-    default=200,
+    default=0,
     help="Ramp the learning rate up linearly over this many steps (0 disables warmup).",
 )
 @click.option(
@@ -1641,7 +1641,7 @@ def extract(**kwargs):
 @click.option(
     "--ema-decay",
     type=click.FloatRange(min=0, max=1, max_open=True),
-    default=0.999,
+    default=0.0,
     help="Export inference models from an EMA of the generator weights with this decay (0 disables it).",
 )
 @click.option(

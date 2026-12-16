@@ -48,8 +48,8 @@ class SineGenerator(torch.nn.Module):
         Args:
             f0 (torch.Tensor): Fundamental frequency tensor of shape (batch_size, length).
         """
-        uv_mask = (f0 > self.voiced_threshold).float()
-        return uv_mask
+        dtype = torch.float32 if f0.device.type == "privateuseone" else f0.dtype
+        return (f0 > self.voiced_threshold).to(dtype)
 
     def _generate_sine_wave(self, f0: torch.Tensor, upsampling_factor: int):
         """
@@ -68,7 +68,7 @@ class SineGenerator(torch.nn.Module):
 
         # Calculate phase increments
         phase_increments = (f0 / self.sampling_rate) * upsampling_grid
-        phase_remainder = torch.fmod(phase_increments[:, :-1, -1:] + 0.5, 1.0) - 0.5
+        phase_remainder = torch.fmod(phase_increments[:, :-1, -1:].float() + 0.5, 1.0) - 0.5
         cumulative_phase = phase_remainder.cumsum(dim=1).fmod(1.0).to(f0.dtype)
         phase_increments += torch.nn.functional.pad(
             cumulative_phase, (0, 0, 1, 0), mode="constant"
@@ -95,7 +95,7 @@ class SineGenerator(torch.nn.Module):
     def forward(self, f0: torch.Tensor, upsampling_factor: int):
         with torch.no_grad():
             # Expand `f0` to include waveform dimensions
-            f0 = f0.float().unsqueeze(-1)
+            f0 = f0.unsqueeze(-1)
 
             # Generate sine waves
             sine_waves = (
@@ -113,8 +113,8 @@ class SineGenerator(torch.nn.Module):
             ).transpose(2, 1)
 
             # Compute noise amplitude
-            noise_amplitude = voiced_mask * self.noise_stddev + (1 - voiced_mask) * (
-                self.sine_amplitude / 3
+            noise_amplitude = (
+                voiced_mask * self.noise_stddev + (1 - voiced_mask) * self.sine_amplitude / 3
             )
 
             # Add Gaussian noise
@@ -161,10 +161,9 @@ class SourceModuleHnNSF(torch.nn.Module):
         self.l_tanh = torch.nn.Tanh()
 
     def forward(self, x: torch.Tensor, upsample_factor: int = 1):
-        with torch.autocast(x.device.type, enabled=False):
-            sine_wavs, uv, _ = self.l_sin_gen(x, upsample_factor)
-            sine_wavs = sine_wavs.to(dtype=self.l_linear.weight.dtype)
-            sine_merge = self.l_tanh(self.l_linear(sine_wavs))
+        sine_wavs, _, _ = self.l_sin_gen(x, upsample_factor)
+        sine_wavs = sine_wavs.to(dtype=self.l_linear.weight.dtype)
+        sine_merge = self.l_tanh(self.l_linear(sine_wavs))
         return sine_merge, None, None
 
 
@@ -287,11 +286,22 @@ class HiFiGANNSFGenerator(torch.nn.Module):
         self.lrelu_slope = LRELU_SLOPE
 
     def forward(
-        self, x: torch.Tensor, f0: torch.Tensor, g: Optional[torch.Tensor] = None
+        self,
+        x: torch.Tensor,
+        f0: torch.Tensor,
+        g: Optional[torch.Tensor] = None,
+        n_res: Optional[int] = None,
     ):
         har_source, _, _ = self.m_source(f0, self.upp)
-        har_source = har_source.squeeze(-1).unsqueeze(1)
-        # new tensor
+        har_source = har_source.transpose(1, 2)
+        if n_res is not None:
+            n = int(n_res)
+            if n * self.upp != har_source.size(-1):
+                har_source = torch.nn.functional.interpolate(
+                    har_source, size=n * self.upp, mode="linear"
+                )
+            if n != x.size(-1):
+                x = torch.nn.functional.interpolate(x, size=n, mode="linear")
         x = self.conv_pre(x)
 
         if g is not None:

@@ -57,10 +57,9 @@ BUCKET_BOUNDARIES = (100, 200, 300, 400, 500, 600, 700, 800, 900)
 LATEST_CHECKPOINT_SUFFIX = 2333333
 BENCHMARK_WARMUP = 10
 DEFAULT_DDP_BUCKET_CAP_MB = 50
-DEFAULT_WARMUP_STEPS = 200
+DEFAULT_WARMUP_STEPS = 0
 DEFAULT_GRAD_CLIP_NORM = 0.0
 DEFAULT_WEIGHT_DECAY = 0.01
-MIN_ADAM_EPS = 1e-8
 
 # experimental settings
 randomized = True
@@ -237,7 +236,7 @@ def parse_arguments(argv=None):
         type=int,
         help="Save the G and D checkpoints every this many steps. The last step always saves them.",
     )
-    parser.add_argument("--batch-size", type=int, default=8, help="Clips per GPU per step.")
+    parser.add_argument("--batch-size", type=int, default=4, help="Clips per GPU per step.")
     parser.add_argument("--gpus", default="0", help="CUDA device indices joined by -, such as 0-1.")
     parser.add_argument(
         "--ddp-reduce-dtype",
@@ -349,7 +348,7 @@ def parse_arguments(argv=None):
     parser.add_argument(
         "--ema-decay",
         type=float,
-        default=0.999,
+        default=0.0,
         help="Export inference models from an EMA of the generator weights with this decay (0 disables it).",
     )
     add_performance_arguments(parser)
@@ -625,23 +624,18 @@ def ddp_reduce_dtype(args, device_ids, capabilities=None):
 
 
 def build_optimizer_param_groups(model, weight_decay=DEFAULT_WEIGHT_DECAY):
-    """Exclude biases, 1D scale/norm tensors, embeddings, and scale-invariant norm base weights from decay."""
-    no_decay_ids = {
+    """Keep the old checkpoint layout but apply RVC's AdamW decay to all parameters."""
+    embedding_ids = {
         id(module.weight)
         for module in model.modules()
         if isinstance(module, torch.nn.Embedding)
     }
-    decay, no_decay = [], []
+    kernels, other = [], []
     for name, param in model.named_parameters():
         if not param.requires_grad:
             continue
-        # Decoupled weight decay on scale-invariant weight_norm direction vectors
-        # (original1 / weight_v) and spectral_norm base weights
-        # (parametrizations.weight.original / weight_orig) shrinks ||w|| without
-        # shrinking the normalized kernel, raising the effective LR and
-        # destabilizing high-LR training.
         if (
-            id(param) in no_decay_ids
+            id(param) in embedding_ids
             or param.ndim <= 1
             or name.endswith(
                 (
@@ -653,15 +647,14 @@ def build_optimizer_param_groups(model, weight_decay=DEFAULT_WEIGHT_DECAY):
                 )
             )
         ):
-            no_decay.append(param)
+            other.append(param)
         else:
-            decay.append(param)
-    groups = []
-    if decay:
-        groups.append({"params": decay, "weight_decay": weight_decay})
-    if no_decay:
-        groups.append({"params": no_decay, "weight_decay": 0.0})
-    return groups
+            kernels.append(param)
+    return [
+        {"params": params, "weight_decay": weight_decay}
+        for params in (kernels, other)
+        if params
+    ]
 
 
 def discriminator_s_uses_spectral_norm(checkpoint_path, default=False):
@@ -1300,7 +1293,12 @@ class Trainer:
                 del ckpt
             except Exception as e:
                 print(f"Failed to load checkpoint: {e}. Using default number of speakers.")
-        config.model.spk_embed_dim = spk_dim
+        # Initialize the full reference embedding before the v2 encoder and D
+        # so single-speaker experiments consume the same seeded random draws.
+        if args.vocoder == "HiFi-GAN" and not last_g:
+            config.model.spk_embed_dim = max(config.model.spk_embed_dim, spk_dim)
+        else:
+            config.model.spk_embed_dim = spk_dim
 
         net_g = Synthesizer(
             config.data.filter_length // 2 + 1,
@@ -1311,7 +1309,13 @@ class Trainer:
             vocoder=args.vocoder,
             checkpointing=args.checkpointing,
             randomized=randomized,
-        ).to(self.device)
+        )
+        if spk_dim < config.model.spk_embed_dim:
+            net_g.emb_g = torch.nn.Embedding.from_pretrained(
+                net_g.emb_g.weight[:spk_dim].detach().clone(), freeze=False
+            )
+            config.model.spk_embed_dim = spk_dim
+        net_g = net_g.to(self.device)
         disc_source = last_d or args.pretrained_d
         # Use weight_norm on DiscriminatorS for fresh runs: PyTorch's flat
         # spectral_norm divides all 256 independent groups in convs.1..4 by one
@@ -1360,7 +1364,7 @@ class Trainer:
             else config.train.learning_rate
         )
         d_ratio = args.d_lr_ratio if args.d_lr_ratio is not None else d_lr_coeff
-        adam_eps = max(float(config.train.eps), MIN_ADAM_EPS)
+        adam_eps = float(config.train.eps)
         self.optim_g = optimizer(
             build_optimizer_param_groups(net_g),
             base_lr * g_lr_coeff,
@@ -1814,19 +1818,20 @@ class Trainer:
     def discriminator_objective(self, wave, y_hat):
         with self.autocast():
             real, fake, _, _ = self.net_d(wave, y_hat.detach())
-        return discriminator_loss(real, fake)[0]
+        return discriminator_loss(real, fake, return_details=False)[0]
 
     def generator_objective(self, generated, frame_count, clip_weight):
         wave, y_hat, spec, ids_slice, z_mask, (_, z_p, m_p, logs_p, _, logs_q) = generated
+        # Build the mel branch first to match RVC's waveform gradient accumulation order.
+        loss_mel = self.mel_loss(wave, y_hat, spec, ids_slice)
         with self.autocast():
             _, fake, fmap_r, fmap_g = self.net_d_for_generator(wave, y_hat)
 
-        loss_mel = self.mel_loss(wave, y_hat, spec, ids_slice)
+        loss_kl = kl_loss(z_p, logs_q, m_p, logs_p, z_mask, frame_count) * self.config.train.c_kl
         loss_fm = feature_loss(fmap_r, fmap_g)
         loss_gen = generator_loss(fake)[0]
         # KL already uses the whole update's valid frame count. The other
         # losses are per-clip means, including when buckets have different sizes.
-        loss_kl = kl_loss(z_p, logs_q, m_p, logs_p, z_mask, frame_count) * self.config.train.c_kl
         if clip_weight != 1.0:
             loss_mel = loss_mel * clip_weight
             loss_fm = loss_fm * clip_weight

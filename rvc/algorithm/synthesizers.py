@@ -70,17 +70,23 @@ class Synthesizer(torch.nn.Module):
         self.randomized = randomized
         self.text_dropout = p_dropout
 
-        self.enc_p = TextEncoder(
-            inter_channels,
-            hidden_channels,
-            filter_channels,
-            n_heads,
-            n_layers,
-            kernel_size,
-            p_dropout,
-            text_enc_hidden_dim,
-            f0=use_f0,
-        )
+        def text_encoder(features):
+            return TextEncoder(
+                inter_channels,
+                hidden_channels,
+                filter_channels,
+                n_heads,
+                n_layers,
+                kernel_size,
+                p_dropout,
+                features,
+                f0=use_f0,
+            )
+
+        # RVC v2 constructs v1 first, then replaces the text encoder. Preserve
+        # that RNG sequence and the fork's parameter order for optimizer resume.
+        v2 = vocoder == "HiFi-GAN" and text_enc_hidden_dim == 768
+        self.enc_p = text_encoder(256 if v2 else text_enc_hidden_dim)
         if use_f0:
             if vocoder == "RefineGAN":
                 self.dec = RefineGANGenerator(
@@ -135,6 +141,8 @@ class Synthesizer(torch.nn.Module):
             gin_channels=gin_channels,
         )
         self.emb_g = torch.nn.Embedding(spk_embed_dim, gin_channels)
+        if v2:
+            self.enc_p = text_encoder(text_enc_hidden_dim)
 
     def remove_weight_norm(self):
         for module in tuple(self.modules()):
@@ -204,6 +212,7 @@ class Synthesizer(torch.nn.Module):
         sid: torch.Tensor = None,
         skip_head: Optional[int] = None,
         return_length: Optional[int] = None,
+        return_length2: Optional[int] = None,
     ):
         """
         Inference of the model.
@@ -214,6 +223,7 @@ class Synthesizer(torch.nn.Module):
             pitch (torch.Tensor, optional): Pitch sequence.
             nsff0 (torch.Tensor, optional): Fine-grained pitch sequence.
             sid (torch.Tensor): Speaker embedding.
+            return_length2 (int, optional): HiFi-GAN output length in frames after resizing.
         """
         g = self.emb_g(sid).unsqueeze(-1)
         flow_head = 0
@@ -224,12 +234,7 @@ class Synthesizer(torch.nn.Module):
         m_p, logs_p, x_mask = self.enc_p(
             phone, pitch, phone_lengths, flow_head if skip_head is not None else None
         )
-        z_p = (
-            m_p
-            + torch.exp(logs_p.clamp(min=-10.0, max=6.0))
-            * torch.randn_like(m_p)
-            * 0.66666
-        ) * x_mask
+        z_p = (m_p + torch.exp(logs_p) * torch.randn_like(m_p) * 0.66666) * x_mask
 
         z = self.flow(z_p, x_mask, g=g, reverse=True)
         if skip_head is not None and return_length is not None:
@@ -237,10 +242,12 @@ class Synthesizer(torch.nn.Module):
             x_mask = x_mask[:, :, decoder_head : decoder_head + return_length]
             if nsff0 is not None:
                 nsff0 = nsff0[:, skip_head : skip_head + return_length]
-        o = (
-            self.dec(z * x_mask, nsff0, g=g)
-            if self.use_f0
-            else self.dec(z * x_mask, g=g)
-        )
+        if self.use_f0:
+            if return_length2 is None:
+                o = self.dec(z * x_mask, nsff0, g=g)
+            else:
+                o = self.dec(z * x_mask, nsff0, g=g, n_res=return_length2)
+        else:
+            o = self.dec(z * x_mask, g=g, n_res=return_length2)
 
         return o, x_mask, (z, z_p, m_p, logs_p)

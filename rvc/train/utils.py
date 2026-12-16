@@ -45,12 +45,7 @@ def _adapt_optimizer_state(optimizer_state, optimizer, model, reset_state=False)
     if len(saved_groups) == len(current_groups) and [
         len(group["params"]) for group in saved_groups
     ] == [len(group["params"]) for group in current_groups]:
-        adapted_groups = []
-        for group in saved_groups:
-            merged = dict(group, **overrides)
-            if "eps" in merged:
-                merged["eps"] = max(float(merged["eps"]), 1e-8)
-            adapted_groups.append(merged)
+        adapted_groups = [dict(group, **overrides) for group in saved_groups]
         return dict(optimizer_state, state=old_state, param_groups=adapted_groups)
 
     if len(saved_groups) == 1 and len(current_groups) > 1:
@@ -80,8 +75,6 @@ def _adapt_optimizer_state(optimizer_state, optimizer, model, reset_state=False)
                     merged["weight_decay"] = current_group.get(
                         "weight_decay", merged.get("weight_decay", 0.0)
                     )
-                    if "eps" in merged:
-                        merged["eps"] = max(float(merged["eps"]), 1e-8)
                     merged["params"] = group_ids
                     new_groups.append(merged)
                 return {"state": new_state, "param_groups": new_groups}

@@ -779,7 +779,7 @@ def rvc_train_tab():
                 warmup_steps = gr.Slider(
                     0,
                     10000,
-                    200,
+                    0,
                     step=1,
                     label=i18n("Warmup Steps"),
                     info=i18n(
@@ -824,7 +824,7 @@ def rvc_train_tab():
                 ema_decay = gr.Slider(
                     0,
                     0.9999,
-                    0.999,
+                    0.0,
                     step=0.0001,
                     label=i18n("Generator EMA Decay"),
                     info=i18n(

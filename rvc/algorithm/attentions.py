@@ -82,12 +82,10 @@ class MultiHeadAttention(torch.nn.Module):
         # Compute query, key, value projections
         q, k, v = self.conv_q(x), self.conv_k(c), self.conv_v(c)
 
-        # Compute attention
-        with torch.autocast(q.device.type, enabled=False):
-            x, _ = self.attention(q.float(), k.float(), v.float(), mask=attn_mask)
+        x, _ = self.attention(q, k, v, mask=attn_mask)
 
         # Final output projection
-        return self.conv_o(x.to(q.dtype))
+        return self.conv_o(x)
 
     def attention(self, query, key, value, mask=None):
         # Reshape and compute scaled dot-product attention
@@ -96,23 +94,21 @@ class MultiHeadAttention(torch.nn.Module):
         key = key.view(b, self.n_heads, self.k_channels, t_s).transpose(2, 3)
         value = value.view(b, self.n_heads, self.k_channels, t_s).transpose(2, 3)
 
-        query = query / math.sqrt(self.k_channels)
-        scores = torch.matmul(query, key.transpose(-2, -1))
+        scale = math.sqrt(self.k_channels)
+        scores = torch.matmul(query / scale, key.transpose(-2, -1))
 
         if self.window_size is not None:
             assert t_s == t_t, "Relative attention only supports self-attention."
-            window = min(self.window_size, t_s - 1)
-            rel_keys = self._relative_embeddings(self.emb_rel_k, window).to(query.dtype)
-            scores += self._band_to_absolute(
-                torch.matmul(query, rel_keys.transpose(-2, -1)), window
-            )
+            rel_keys = self._relative_embeddings(self.emb_rel_k, t_s)
+            logits = torch.matmul(query / scale, rel_keys.transpose(-2, -1))
+            scores = scores + self._relative_to_absolute(logits)
 
         if self.proximal_bias:
             assert t_s == t_t, "Proximal bias only supports self-attention."
             scores += self._attention_bias_proximal(t_s).to(scores.device, scores.dtype)
 
         if mask is not None:
-            mask_value = -1e9 if scores.dtype == torch.float32 else -1e4
+            mask_value = -1e4
             scores = scores.masked_fill(mask == 0, mask_value)
             if self.block_length is not None:
                 block_mask = (
@@ -129,34 +125,32 @@ class MultiHeadAttention(torch.nn.Module):
         output = torch.matmul(p_attn, value)
 
         if self.window_size is not None:
-            rel_values = self._relative_embeddings(self.emb_rel_v, window).to(p_attn.dtype)
-            output += torch.matmul(self._absolute_to_band(p_attn, window), rel_values)
+            rel_values = self._relative_embeddings(self.emb_rel_v, t_s)
+            output = output + torch.matmul(self._absolute_to_relative(p_attn), rel_values)
 
         return output.transpose(2, 3).contiguous().view(b, d, t_t), p_attn
 
-    def _relative_embeddings(self, embeddings, window):
-        start = self.window_size - window
-        return embeddings[:, start : start + 2 * window + 1].unsqueeze(0)
+    def _relative_embeddings(self, embeddings, length):
+        # Each query sees offsets from -(length - 1) through length - 1.
+        pad = length - 1 - self.window_size
+        if pad > 0:
+            embeddings = torch.nn.functional.pad(embeddings, (0, 0, pad, pad))
+        start = max(-pad, 0)
+        return embeddings[:, start : start + 2 * length - 1].unsqueeze(0)
 
     @staticmethod
-    def _band_to_absolute(x, window):
+    def _relative_to_absolute(x):
         batch, heads, length, width = x.size()
-        span = length + 2 * window
-        x = torch.nn.functional.pad(x, (0, span + 1 - width))
-        x = x.reshape(batch, heads, length * (span + 1))[:, :, : length * span]
-        return x.reshape(batch, heads, length, span)[:, :, :, window : window + length]
+        x = torch.nn.functional.pad(x, (0, 1)).flatten(2)
+        x = torch.nn.functional.pad(x, (0, length - 1))
+        return x.view(batch, heads, length + 1, width)[:, :, :length, length - 1 :]
 
     @staticmethod
-    def _absolute_to_band(x, window):
+    def _absolute_to_relative(x):
         batch, heads, length, _ = x.size()
-        span = length + 2 * window
-        x = torch.nn.functional.pad(x, (window, window)).reshape(
-            batch, heads, length * span
-        )
-        x = torch.nn.functional.pad(x, (0, length))
-        return x.reshape(batch, heads, length, span + 1)[
-            :, :, :, : 2 * window + 1
-        ].contiguous()
+        x = torch.nn.functional.pad(x, (0, length - 1)).flatten(2)
+        x = torch.nn.functional.pad(x, (length, 0))
+        return x.view(batch, heads, length, 2 * length)[:, :, :, 1:]
 
     def _attention_bias_proximal(self, length):
         r = torch.arange(length, dtype=torch.float32)

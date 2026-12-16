@@ -43,7 +43,6 @@ class HiFiGANGenerator(torch.nn.Module):
         )
 
         self.ups = torch.nn.ModuleList()
-        self.resblocks = torch.nn.ModuleList()
 
         for i, (u, k) in enumerate(zip(upsample_rates, upsample_kernel_sizes)):
             padding = (k - u) // 2 if u % 2 == 0 else u // 2 + u % 2
@@ -59,10 +58,11 @@ class HiFiGANGenerator(torch.nn.Module):
                     )
                 )
             )
+
+        self.resblocks = torch.nn.ModuleList()
+        for i in range(len(self.ups)):
             ch = upsample_initial_channel // (2 ** (i + 1))
-            for j, (k, d) in enumerate(
-                zip(resblock_kernel_sizes, resblock_dilation_sizes)
-            ):
+            for k, d in zip(resblock_kernel_sizes, resblock_dilation_sizes):
                 self.resblocks.append(ResBlock(ch, k, d))
 
         self.conv_post = torch.nn.Conv1d(ch, 1, 7, 1, padding=3, bias=False)
@@ -71,8 +71,11 @@ class HiFiGANGenerator(torch.nn.Module):
         if gin_channels != 0:
             self.cond = torch.nn.Conv1d(gin_channels, upsample_initial_channel, 1)
 
-    def forward(self, x: torch.Tensor, g: Optional[torch.Tensor] = None):
-        # new tensor
+    def forward(
+        self, x: torch.Tensor, g: Optional[torch.Tensor] = None, n_res: Optional[int] = None
+    ):
+        if n_res is not None and n_res != x.size(-1):
+            x = torch.nn.functional.interpolate(x, size=int(n_res), mode="linear")
         x = self.conv_pre(x)
 
         if g is not None:
