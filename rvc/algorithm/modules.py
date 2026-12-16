@@ -1,5 +1,6 @@
 import torch
 from rvc.algorithm.commons import fused_add_tanh_sigmoid_multiply
+from shared.tpu import autocast_context
 
 
 class WaveNet(torch.nn.Module):
@@ -96,10 +97,23 @@ class WaveNet(torch.nn.Module):
 
             # Activation with fused Tanh-Sigmoid
             if is_tpu:
-                in_act = x_in + g_l
-                acts = torch.tanh(
-                    in_act[:, : self.hidden_channels, :]
-                ) * torch.sigmoid(in_act[:, self.hidden_channels :, :])
+                # Match TorchScript fused_add_tanh_sigmoid_multiply, whose autocast
+                # policy promotes FP16/BF16 inputs to FP32 before add/tanh/sigmoid.
+                with autocast_context(x.device.type, enabled=False):
+                    x_act = (
+                        x_in.float()
+                        if x_in.dtype in (torch.float16, torch.bfloat16)
+                        else x_in
+                    )
+                    g_act = (
+                        g_l.float()
+                        if g_l.dtype in (torch.float16, torch.bfloat16)
+                        else g_l
+                    )
+                    in_act = x_act + g_act
+                    acts = torch.tanh(
+                        in_act[:, : self.hidden_channels, :]
+                    ) * torch.sigmoid(in_act[:, self.hidden_channels :, :])
             else:
                 acts = fused_add_tanh_sigmoid_multiply(x_in, g_l, n_channels_tensor)
             acts = self.drop(acts)

@@ -11,7 +11,8 @@ import torch.nn.functional as F
 import torchaudio
 
 import core
-from rvc.algorithm.discriminators import DiscriminatorR, MultiPeriodDiscriminator
+from rvc.algorithm.commons import _safe_l2_norm, fused_add_tanh_sigmoid_multiply
+from rvc.algorithm.discriminators import DiscriminatorP, DiscriminatorR, MultiPeriodDiscriminator
 from rvc.algorithm.generators.refinegan import RefineGANGenerator
 from rvc.algorithm.modules import WaveNet
 from rvc.train.data_utils import TextAudioCollateMultiNSFsid
@@ -33,7 +34,9 @@ from rvc.train.utils import HParams, _adapt_optimizer_state, _move_tpu_tensors_t
 from shared.tpu import (
     DEFAULT_TPU_PAD_TO_FRAMES,
     _weight_norm_forward_tpu,
+    fork_rng_context,
     reflect_pad_1d,
+    seed_tpu_only,
     stft_magnitude_dft,
 )
 
@@ -73,6 +76,14 @@ class TPUTrainingTests(unittest.TestCase):
 
     def test_tpu_precision_and_ddp_reduce_dtype(self):
         self.assertEqual(
+            resolve_train_dtype(None, False, True, device_type="tpu"),
+            (torch.bfloat16, torch.float16, []),
+        )
+        self.assertEqual(
+            resolve_train_dtype("", False, True, device_type="tpu"),
+            (torch.bfloat16, torch.float16, []),
+        )
+        self.assertEqual(
             resolve_train_dtype("bf16", False, True, device_type="tpu"),
             (torch.bfloat16, torch.float16, []),
         )
@@ -86,6 +97,15 @@ class TPUTrainingTests(unittest.TestCase):
         )
         self.assertEqual(
             resolve_train_dtype("bf16", False, False, device_type="tpu"),
+            (torch.float32, torch.float32, []),
+        )
+        self.assertEqual(
+            resolve_train_dtype(None, False, False, device_type="tpu"),
+            (torch.float32, torch.float32, []),
+        )
+        # Non-TPU with unset precision remains FP32.
+        self.assertEqual(
+            resolve_train_dtype(None, True, True),
             (torch.float32, torch.float32, []),
         )
 
@@ -265,6 +285,23 @@ class TPUTrainingTests(unittest.TestCase):
             (y1 * grad_out).sum().backward()
             (y2 * grad_out).sum().backward()
             torch.testing.assert_close(x2.grad, x1.grad, atol=1e-5, rtol=1e-5)
+
+        # Identity resampling (orig_freq == new_freq) must be a no-op like torchaudio.
+        x_id = torch.randn(2, 16, 64)
+        torch.testing.assert_close(
+            gen._resample_tpu(x_id, 64, 64),
+            torchaudio.functional.resample(
+                x_id,
+                orig_freq=64,
+                new_freq=64,
+                lowpass_filter_width=64,
+                rolloff=0.9475937167399596,
+                resampling_method="sinc_interp_kaiser",
+                beta=14.769656459379492,
+            ),
+            atol=0,
+            rtol=0,
+        )
 
     def test_multiscale_mel_loss_uses_python_float_log_base(self):
         loss_fn = MultiScaleMelSpectrogramLoss(sample_rate=32000)
@@ -500,6 +537,107 @@ class TPUTrainingTests(unittest.TestCase):
         (out_tpu * grad_out).sum().backward()
         torch.testing.assert_close(x2.grad, g_x1, atol=1e-6, rtol=1e-6)
         torch.testing.assert_close(g2.grad, g_g1, atol=1e-6, rtol=1e-6)
+
+        # Under BF16 autocast, TorchScript fused_add_tanh_sigmoid_multiply promotes
+        # inputs to FP32 before add/tanh/sigmoid. Verify the TPU formula matches.
+        x_bf = torch.full((1, 8, 4), 1.5, dtype=torch.bfloat16)
+        g_bf = torch.full((1, 8, 1), 0.004, dtype=torch.bfloat16)
+        n_ch = torch.IntTensor([4])
+        with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+            jit_bf = fused_add_tanh_sigmoid_multiply(x_bf, g_bf, n_ch)
+            with torch.amp.autocast("cpu", enabled=False):
+                in_act = x_bf.float() + g_bf.float()
+                tpu_bf = torch.tanh(in_act[:, :4, :]) * torch.sigmoid(in_act[:, 4:, :])
+        self.assertEqual(jit_bf.dtype, torch.float32)
+        self.assertEqual(tpu_bf.dtype, torch.float32)
+        torch.testing.assert_close(tpu_bf, jit_bf, atol=0, rtol=0)
+
+    def test_safe_l2_norm_matches_get_total_norm_edge_cases(self):
+        for grads in (
+            [torch.tensor([3.0, 4.0]), torch.tensor([12.0])],
+            [torch.zeros(4), torch.zeros(3)],
+            [torch.tensor([float("inf"), 1.0]), torch.tensor([2.0])],
+            [torch.tensor([float("nan"), 1.0]), torch.tensor([2.0])],
+        ):
+            expected = torch.nn.utils.get_total_norm(grads, norm_type=2.0, foreach=False)
+            actual = _safe_l2_norm(torch.stack([_safe_l2_norm(g) for g in grads]))
+            if torch.isnan(expected):
+                self.assertTrue(torch.isnan(actual))
+            elif torch.isinf(expected):
+                self.assertTrue(torch.isinf(actual))
+            else:
+                torch.testing.assert_close(actual, expected, atol=0, rtol=1e-6)
+
+        # Overflow/underflow-safe scaling keeps extreme finite norms exact.
+        huge = [torch.tensor([3e30, 4e30]), torch.tensor([12e30])]
+        tiny = [torch.tensor([3e-30, 4e-30]), torch.tensor([12e-30])]
+        torch.testing.assert_close(
+            _safe_l2_norm(torch.stack([_safe_l2_norm(g) for g in huge])),
+            torch.tensor(13e30),
+            atol=0,
+            rtol=1e-6,
+        )
+        torch.testing.assert_close(
+            _safe_l2_norm(torch.stack([_safe_l2_norm(g) for g in tiny])),
+            torch.tensor(13e-30),
+            atol=0,
+            rtol=1e-6,
+        )
+
+    def test_tpu_fork_rng_context_and_seed_tpu_only(self):
+        # Verify 0-arg get_rng_state / 1-arg set_rng_state works without TypeError.
+        state_box = {"val": 100}
+        fake_tpu_mod = MagicMock()
+        fake_tpu_mod.get_rng_state.side_effect = lambda: state_box["val"]
+        fake_tpu_mod.set_rng_state.side_effect = lambda s: state_box.__setitem__("val", s)
+        fake_dev = MagicMock()
+        fake_dev.type = "tpu"
+
+        torch.manual_seed(42)
+        expected_cpu_next = torch.rand(4)
+        torch.manual_seed(42)
+        with patch.object(torch, "tpu", fake_tpu_mod, create=True):
+            with fork_rng_context(fake_dev):
+                _ = torch.rand(10)
+                state_box["val"] = 999
+        self.assertEqual(state_box["val"], 100)
+        torch.testing.assert_close(torch.rand(4), expected_cpu_next, atol=0, rtol=0)
+
+        # Verify seed_tpu_only preserves CPU RNG state even when falling back to torch.manual_seed.
+        torch.manual_seed(77)
+        expected_after = torch.rand(4)
+        torch.manual_seed(77)
+        with patch.object(torch, "tpu", None, create=True):
+            seed_tpu_only(123456)
+        torch.testing.assert_close(torch.rand(4), expected_after, atol=0, rtol=0)
+
+    def test_effective_conv_weight_moves_tpu_tensors_to_cpu_before_vector_norm(self):
+        disc = DiscriminatorP(2)
+        conv = disc.convs[-1]
+        orig0 = conv.parametrizations.weight.original0
+        orig1 = conv.parametrizations.weight.original1
+        expected = Trainer._effective_conv_weight_2d(conv)
+
+        class _FakeTpuTensor:
+            def __init__(self, data):
+                self._data = data
+                self.device = MagicMock()
+                self.device.type = "tpu"
+
+            def detach(self):
+                return self
+
+            def cpu(self):
+                return self._data
+
+        fake_plist = MagicMock()
+        fake_plist.original0 = _FakeTpuTensor(orig0.detach())
+        fake_plist.original1 = _FakeTpuTensor(orig1.detach())
+        fake_conv = MagicMock()
+        fake_conv.parametrizations.weight = fake_plist
+
+        actual = Trainer._effective_conv_weight_2d(fake_conv)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 if __name__ == "__main__":

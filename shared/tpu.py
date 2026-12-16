@@ -2,7 +2,7 @@ import glob
 import importlib.util
 import math
 import os
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_TPU_CACHE_DIR = os.environ.get(
@@ -394,6 +394,26 @@ def set_rng_state(state, dev=None):
         return False
 
 
+def seed_tpu_only(seed):
+    """Seed the TPU RNG without advancing or overwriting CPU RNG state."""
+    seed = int(seed)
+    tpu_mod = getattr(torch, "tpu", None)
+    for fn_name in ("manual_seed", "manual_seed_all"):
+        seeder = getattr(tpu_mod, fn_name, None) if tpu_mod is not None else None
+        if callable(seeder):
+            try:
+                seeder(seed)
+                return True
+            except Exception:
+                pass
+    cpu_state = torch.get_rng_state()
+    try:
+        torch.manual_seed(seed)
+    finally:
+        torch.set_rng_state(cpu_state)
+    return True
+
+
 def fork_rng_devices(dev):
     if dev is None or dev.type == "cpu":
         return []
@@ -407,6 +427,27 @@ def fork_rng_devices(dev):
         ):
             return []
     return [dev]
+
+
+@contextmanager
+def fork_rng_context(dev):
+    """Fork CPU and device RNG safely, including TorchTPU signature variants."""
+    if dev is None or dev.type == "cpu":
+        with torch.random.fork_rng(devices=[], device_type="cpu"):
+            yield
+        return
+    if dev.type == "tpu":
+        cpu_state = torch.get_rng_state()
+        tpu_state = get_rng_state(dev)
+        try:
+            yield
+        finally:
+            torch.set_rng_state(cpu_state)
+            if tpu_state is not None:
+                set_rng_state(tpu_state, dev)
+        return
+    with torch.random.fork_rng(devices=[dev], device_type=dev.type):
+        yield
 
 
 def torchrun_active():

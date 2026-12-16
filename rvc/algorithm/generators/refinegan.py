@@ -392,6 +392,8 @@ class RefineGANGenerator(nn.Module):
         self._tpu_resample_cache = {}
 
     def _resample_tpu(self, x: torch.Tensor, orig_freq: int, new_freq: int) -> torch.Tensor:
+        if orig_freq == new_freq:
+            return x
         gcd = math.gcd(orig_freq, new_freq)
         orig_ratio = orig_freq // gcd
         new_ratio = new_freq // gcd

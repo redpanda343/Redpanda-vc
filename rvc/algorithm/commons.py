@@ -133,6 +133,19 @@ def sequence_mask(length: torch.Tensor, max_length: Optional[int] = None):
     return x.unsqueeze(0) < length.unsqueeze(1)
 
 
+def _safe_l2_norm(tensor: torch.Tensor) -> torch.Tensor:
+    """Overflow/underflow-safe FP32 L2 norm without aten::linalg_vector_norm."""
+    t = tensor.float()
+    if t.numel() == 0:
+        return t.new_zeros(())
+    scale = t.abs().max()
+    safe_scale = torch.where(
+        (scale > 0) & torch.isfinite(scale), scale, torch.ones_like(scale)
+    )
+    scaled = t / safe_scale
+    return scale * torch.sqrt((scaled * scaled).sum())
+
+
 def grad_norm(parameters, norm_type: float = 2.0):
     """
     Calculates norm of parameter gradients
@@ -153,9 +166,8 @@ def grad_norm(parameters, norm_type: float = 2.0):
         and float(norm_type) == 2.0
         and not has_native_vector_norm()
     ):
-        return torch.sqrt(
-            torch.stack([(g.float() * g.float()).sum() for g in gradients]).sum()
-        )
+        per_tensor = torch.stack([_safe_l2_norm(g) for g in gradients])
+        return _safe_l2_norm(per_tensor)
 
     total_norm = torch.nn.utils.get_total_norm(
         gradients,

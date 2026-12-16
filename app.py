@@ -28,6 +28,19 @@ CONFIG_TEMPLATE_PATH = os.path.join(now_dir, "assets", "config_template.json")
 if not os.path.exists(CONFIG_PATH):
     print("Config file not found. Creating fresh from template.")
     shutil.copy(CONFIG_TEMPLATE_PATH, CONFIG_PATH)
+    try:
+        import json
+        from shared.tpu import tpu_available
+        import torch
+
+        if not torch.cuda.is_available() and tpu_available():
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                _cfg = json.load(f)
+            _cfg["precision"] = "bf16"
+            with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+                json.dump(_cfg, f, indent=4, ensure_ascii=False)
+    except Exception:
+        pass
 
 # Plataform config
 from shared.platform import platform_config

@@ -14,9 +14,10 @@ from shared.tpu import (
     device as tpu_device,
     disable_child_autoload as disable_tpu_child_autoload,
     distributed_backend as tpu_distributed_backend,
-    fork_rng_devices,
+    fork_rng_context,
     get_rng_state as get_tpu_rng_state,
     require_tpu,
+    seed_tpu_only,
     set_rng_state as set_tpu_rng_state,
     sync as tpu_sync,
     torchrun_active,
@@ -434,7 +435,7 @@ def parse_arguments(argv=None):
     args.experiment_dir = os.path.join(now_dir, "logs", args.model_name)
     # Defer CUDA device property queries into worker processes so the parent
     # never initializes an idle CUDA context on GPU 0 before mp.spawn.
-    args.configured_precision = configured_precision()
+    args.configured_precision = configured_precision(default=None)
     args.train_dtype = torch.float32
     args.export_dtype = torch.float32
     args.reduce_dtype = torch.float32
@@ -552,26 +553,27 @@ def resolve_training_devices(gpus):
     return "cpu", [0]
 
 
-def configured_precision():
+def configured_precision(default="fp32"):
     try:
         with open(
             os.path.join(now_dir, "assets", "config.json"), "r", encoding="utf-8"
         ) as f:
             return json.load(f)["precision"]
     except (FileNotFoundError, json.JSONDecodeError, KeyError):
-        return "fp32"
+        return default
 
 
 def resolve_train_dtype(
     precision, cuda_available, bf16_supported, device_names=(), device_type=None
 ):
     if device_type == "tpu":
-        if precision in ("bf16", "fp16") and bf16_supported:
+        if precision in (None, "", "bf16", "fp16") and bf16_supported:
             train_dtype = torch.bfloat16
         else:
             train_dtype = torch.float32
         export_dtype = torch.float32 if train_dtype == torch.float32 else torch.float16
         return train_dtype, export_dtype, []
+    precision = precision or "fp32"
     if precision == "bf16" and cuda_available and bf16_supported:
         train_dtype = torch.bfloat16
     elif precision == "fp16" and cuda_available:
@@ -590,8 +592,13 @@ def resolve_train_dtype(
 
 
 def configured_train_dtype():
-    precision = configured_precision()
+    precision = configured_precision(default=None)
     cuda_available = torch.cuda.is_available()
+    if not cuda_available and tpu_available():
+        train_dtype, _, _ = resolve_train_dtype(
+            precision, False, tpu_bf16_supported(), device_type="tpu"
+        )
+        return train_dtype
     bf16_supported = cuda_available and torch.cuda.is_bf16_supported()
     train_dtype, _, _ = resolve_train_dtype(precision, cuda_available, bf16_supported)
     return train_dtype
@@ -2116,20 +2123,25 @@ class Trainer:
             if res_params:
                 disc_sub_grad_norms["grad/norm_d_res"] = commons.grad_norm(res_params)
 
+        tpu_replay_seed = None
+        if (
+            accumulating
+            and self.device.type == "tpu"
+            and get_tpu_rng_state(self.device) is None
+        ):
+            # When TorchTPU does not expose get/set_rng_state, deterministically
+            # seed TPU RNG identically before both D and G passes so both see the
+            # exact same posterior samples, vocoder noise, and dropout masks.
+            tpu_replay_seed = int(torch.randint(0, 1 << 62, ()).item())
+
         for discriminator_step in range(d_step_per_g_step):
             last_d = discriminator_step + 1 == d_step_per_g_step
             self.optim_d.zero_grad(set_to_none=True)
             disc_losses = []
-            replay_devices = fork_rng_devices(self.device)
-            replay = (
-                torch.random.fork_rng(
-                    devices=replay_devices,
-                    device_type=self.device.type if replay_devices else "cpu",
-                )
-                if accumulating
-                else nullcontext()
-            )
+            replay = fork_rng_context(self.device) if accumulating else nullcontext()
             with replay:
+                if tpu_replay_seed is not None:
+                    seed_tpu_only(tpu_replay_seed)
                 for i, batch in enumerate(batches):
                     if accumulating:
                         with torch.no_grad():
@@ -2165,6 +2177,8 @@ class Trainer:
         if self.freeze_discriminator:
             self.net_d.requires_grad_(False)
         try:
+            if tpu_replay_seed is not None:
+                seed_tpu_only(tpu_replay_seed)
             losses = None
             for i, batch in enumerate(batches):
                 with self._sync_context(self.net_g, i == len(batches) - 1):
@@ -2209,24 +2223,31 @@ class Trainer:
     @staticmethod
     def _effective_conv_weight_2d(conv):
         """Read a conv layer's effective weight reshaped to 2D without mutating spectral_norm state."""
+
+        def _read(tensor):
+            t = tensor.detach()
+            if t.device.type == "tpu":
+                t = t.cpu()
+            return t.float()
+
         plist = getattr(getattr(conv, "parametrizations", None), "weight", None)
         if plist is not None:
             if hasattr(plist, "original0") and hasattr(plist, "original1"):
-                g = plist.original0.detach().float()
-                v = plist.original1.detach().float()
+                g = _read(plist.original0)
+                v = _read(plist.original1)
                 v_flat = v.reshape(v.shape[0], -1)
                 v_norm = torch.linalg.vector_norm(v_flat, dim=1, keepdim=True).clamp(min=1e-12)
                 return v_flat * (g.reshape(v.shape[0], 1) / v_norm)
             if hasattr(plist, "original"):
-                orig = plist.original.detach().float()
+                orig = _read(plist.original)
                 orig_2d = orig.reshape(orig.shape[0], -1)
                 if len(plist) > 0 and hasattr(plist[0], "_u") and hasattr(plist[0], "_v"):
-                    u = plist[0]._u.detach().float()
-                    v = plist[0]._v.detach().float()
+                    u = _read(plist[0]._u)
+                    v = _read(plist[0]._v)
                     sigma = torch.dot(u, torch.mv(orig_2d, v)).abs().clamp(min=1e-12)
                     return orig_2d / sigma
                 return orig_2d
-        w = conv.weight.detach().float()
+        w = _read(conv.weight)
         return w.reshape(w.shape[0], -1)
 
     @classmethod
