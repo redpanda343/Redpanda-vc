@@ -540,7 +540,7 @@ def run_extract_script(
     model_name: str,
     f0_method: str,
     cpu_cores: int,
-    gpu: int,
+    gpu: str,
     sample_rate: int,
     embedder_model: str,
     include_mutes: int = 2,
@@ -552,6 +552,19 @@ def run_extract_script(
         int(sample_rate) != 40000 or embedder_model != "contentvec"
     ):
         raise ValueError("RVC v1 extraction requires ContentVec at 40000 Hz.")
+    from shared.tpu import is_tpu_spec, subprocess_env as tpu_subprocess_env
+
+    gpu_str = str(gpu).strip()
+    use_tpu = is_tpu_spec(gpu_str)
+    if use_tpu:
+        if f0_method not in {"rmvpe", "pm"}:
+            raise ValueError(
+                f"TPU extraction currently supports RMVPE (or CPU PM) for F0, not '{f0_method}'."
+            )
+        if embedder_model != "contentvec":
+            raise ValueError(
+                f"TPU extraction currently supports ContentVec only, not '{embedder_model}'."
+            )
     model_path = os.path.join(logs_path, model_name)
     extract = os.path.join("shared", "extract", "extract.py")
 
@@ -564,7 +577,7 @@ def run_extract_script(
                 model_path,
                 f0_method,
                 cpu_cores,
-                gpu,
+                gpu_str,
                 sample_rate,
                 embedder_model,
                 include_mutes,
@@ -573,7 +586,8 @@ def run_extract_script(
         ),
     ]
 
-    result = subprocess.run(command_1)
+    env = tpu_subprocess_env(use_tpu=True) if use_tpu else None
+    result = subprocess.run(command_1, env=env)
     if result.returncode != 0:
         return f"Feature extraction failed for model {model_name}. Please check the console logs for more details."
 
@@ -629,6 +643,21 @@ def append_data_shutdown_log(
         f.write(log_entry)
 
 
+def _build_train_env(gpu: str, tpu_chips: int = 1):
+    from shared.tpu import (
+        collect_tpu_distributed_env,
+        is_tpu_spec,
+        subprocess_env as tpu_subprocess_env,
+    )
+
+    if not is_tpu_spec(gpu):
+        return None
+    chips = int(tpu_chips or 1)
+    if chips > 1:
+        return collect_tpu_distributed_env(python)
+    return tpu_subprocess_env(use_tpu=True)
+
+
 def _build_train_command(
     model_name: str,
     save_only_latest: bool,
@@ -670,7 +699,10 @@ def _build_train_command(
     grad_clip_norm: float = 0.0,
     v3_discriminator: bool = False,
     multiscale_mel_loss: bool = False,
+    tpu_chips: int = 1,
 ):
+    from shared.tpu import is_tpu_spec
+
     if version not in {"v1", "v2"}:
         raise ValueError(f"Unsupported RVC version: {version}")
     if version == "v1" and (int(sample_rate) != 40000 or vocoder != "HiFi-GAN"):
@@ -704,10 +736,42 @@ def _build_train_command(
                 "Please provide the path to at least a custom pretrained G or D model."
             )
 
+    gpu_arg = str(gpu).strip()
+    use_tpu = is_tpu_spec(gpu_arg)
+    chips = int(tpu_chips or 1)
+    if chips < 1:
+        raise ValueError("tpu_chips must be at least 1.")
+    reduce_dtype_arg = str(ddp_reduce_dtype).lower()
+    if use_tpu:
+        if reduce_dtype_arg == "fp16":
+            raise ValueError(
+                "FP16 gradient communication is not supported on TPU; use auto, bf16, or fp32."
+            )
+        # Never pass CUDA-only flags when launching TorchTPU training.
+        cache_data_in_gpu = False
+        cuda_graphs = False
+        allow_tf32 = False
+        cudnn_benchmark = False
+        ddp_autotune = False
+        nccl_diagnostics = False
+        if chips > 1:
+            gpu_arg = "tpu"
+
     train_script_path = os.path.join("rvc", "train", "train.py")
+    if use_tpu and chips > 1:
+        launcher = [
+            python,
+            "-m",
+            "torch.distributed.run",
+            "--standalone",
+            "--nproc_per_node",
+            str(chips),
+            train_script_path,
+        ]
+    else:
+        launcher = [python, train_script_path]
     command = [
-        python,
-        train_script_path,
+        *launcher,
         "--model-name",
         model_name,
         "--sample-rate",
@@ -719,7 +783,7 @@ def _build_train_command(
         "--batch-size",
         str(batch_size),
         "--gpus",
-        str(gpu),
+        gpu_arg,
         "--vocoder",
         vocoder,
         "--version",
@@ -737,7 +801,7 @@ def _build_train_command(
         "--lr-final-ratio",
         str(float(lr_final_ratio)),
         "--ddp-reduce-dtype",
-        str(ddp_reduce_dtype).lower(),
+        reduce_dtype_arg,
         "--ddp-bucket-cap-mb",
         str(int(ddp_bucket_cap_mb)),
         "--grad-accum-steps",
@@ -821,6 +885,7 @@ def run_train_script(
     grad_clip_norm: float = 0.0,
     v3_discriminator: bool = False,
     multiscale_mel_loss: bool = False,
+    tpu_chips: int = 1,
 ):
     command = _build_train_command(
         model_name,
@@ -863,8 +928,10 @@ def run_train_script(
         grad_clip_norm=grad_clip_norm,
         v3_discriminator=v3_discriminator,
         multiscale_mel_loss=multiscale_mel_loss,
+        tpu_chips=tpu_chips,
     )
-    result = subprocess.run(command)
+    env = _build_train_env(gpu, tpu_chips=tpu_chips)
+    result = subprocess.run(command, env=env)
     if result.returncode != 0:
         return f"Training failed for model {model_name}. Please check the console logs for more details."
 
@@ -932,6 +999,7 @@ def start_train_script(
     grad_clip_norm: float = 0.0,
     v3_discriminator: bool = False,
     multiscale_mel_loss: bool = False,
+    tpu_chips: int = 1,
 ):
     command = _build_train_command(
         model_name,
@@ -974,7 +1042,9 @@ def start_train_script(
         grad_clip_norm=grad_clip_norm,
         v3_discriminator=v3_discriminator,
         multiscale_mel_loss=multiscale_mel_loss,
+        tpu_chips=tpu_chips,
     )
+    env = _build_train_env(gpu, tpu_chips=tpu_chips)
 
     on_success = None
     if generate_index or shutdown_check:
@@ -1006,6 +1076,7 @@ def start_train_script(
         model_name,
         cwd=now_dir,
         on_success=on_success,
+        env=env,
     )
 
 
@@ -1466,7 +1537,12 @@ def preprocess(**kwargs):
 @click.option(
     "--cpu-cores", type=click.IntRange(1, 64), default=None, help="Number of CPU cores."
 )
-@click.option("--gpu", type=str, default="-", help="GPU device to use (e.g. '0').")
+@click.option(
+    "--gpu",
+    type=str,
+    default="-",
+    help="Device(s) to use: CUDA indices (e.g. '0' or '0-1'), 'tpu', 'tpu:0', 'cpu', or '-'.",
+)
 @click.option(
     "--sample-rate",
     required=True,
@@ -1564,13 +1640,19 @@ def extract(**kwargs):
     help="RVC feature and model version.",
 )
 @click.option(
-    "--batch-size", type=click.IntRange(min=1), default=4, help="Training clips per GPU."
+    "--batch-size", type=click.IntRange(min=1), default=4, help="Training clips per device (GPU/TPU)."
 )
 @click.option(
     "--gpu",
     type=str,
     default="0",
     help="Training device(s): CUDA indices (e.g. 0 or 0-1), 'tpu', 'tpu:0', 'cpu', or '-'.",
+)
+@click.option(
+    "--tpu-chips",
+    type=click.IntRange(min=1),
+    default=1,
+    help="Number of local TPU chips for multi-chip distributed training via torchrun (1 for single-chip).",
 )
 @click.option(
     "--pretrained/--no-pretrained",
@@ -1750,6 +1832,7 @@ def train(**kwargs):
         grad_clip_norm=kwargs["grad_clip_norm"],
         v3_discriminator=kwargs["v3_discriminator"],
         multiscale_mel_loss=kwargs["multiscale_mel_loss"],
+        tpu_chips=kwargs["tpu_chips"],
     )
     click.echo(result)
 
@@ -1837,6 +1920,11 @@ def audio_analyzer(**kwargs):
 
 
 def main():
+    import importlib.util
+
+    if importlib.util.find_spec("torch_tpu") is not None:
+        os.environ.setdefault("RVC_TPU_DISABLE_AUTOLOAD", "1")
+        os.environ.setdefault("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
     cli()
 
 

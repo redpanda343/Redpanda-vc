@@ -1,8 +1,9 @@
-import torch
 import json
 import os
 
-from shared.tpu import tpu_available
+from shared.tpu import detect_local_tpu_chips, get_tpu_info, tpu_available
+
+import torch
 
 version_config_paths = [
     os.path.join("v1", "40k.json"),
@@ -73,8 +74,21 @@ def max_vram_gpu(gpu):
         gpu_properties = torch.cuda.get_device_properties(gpu)
         total_memory_gb = round(gpu_properties.total_memory / 1024 / 1024 / 1024)
         return total_memory_gb
-    else:
-        return "8"
+    if tpu_available():
+        _, _, hbm_gib = detect_local_tpu_chips()
+        return hbm_gib if hbm_gib else 16
+    return 8
+
+
+def is_tpu_host():
+    return not torch.cuda.is_available() and tpu_available()
+
+
+def get_tpu_chip_count():
+    if not is_tpu_host():
+        return 0
+    _, chip_count, _ = detect_local_tpu_chips()
+    return chip_count
 
 
 def get_gpu_info():
@@ -91,9 +105,9 @@ def get_gpu_info():
     if len(gpu_infos) > 0:
         gpu_info = "\n".join(gpu_infos)
     elif tpu_available():
-        gpu_info = "TPU (TorchTPU)"
+        gpu_info = get_tpu_info()
     else:
-        gpu_info = "Unfortunately, there is no compatible GPU available to support your training."
+        gpu_info = "Unfortunately, there is no compatible GPU or TPU available to support your training."
     return gpu_info
 
 

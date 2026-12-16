@@ -7,6 +7,7 @@ sys.path.append(now_dir)
 
 import gradio as gr
 from assets.i18n.i18n import I18nAuto
+from rvc.configs.config import is_tpu_host
 
 i18n = I18nAuto()
 
@@ -38,11 +39,24 @@ def get_precision():
 
 
 def precision_tab():
+    tpu_host = is_tpu_host()
+    current_precision = get_precision()
+    if tpu_host:
+        choices = ["bf16", "fp32"]
+        value = current_precision if current_precision in choices else "bf16"
+        info = i18n(
+            "Select the precision to use for training. TorchTPU trains natively in BF16 (recommended) or FP32."
+        )
+    else:
+        choices = ["fp32", "fp16", "bf16"]
+        value = current_precision
+        info = i18n("Select the precision you want to use for training and inference.")
+
     precision = gr.Radio(
         label=i18n("Precision"),
-        info=i18n("Select the precision you want to use for training and inference."),
-        value=get_precision(),
-        choices=["fp32", "fp16", "bf16"],
+        info=info,
+        value=value,
+        choices=choices,
         interactive=True,
     )
     precision_info = gr.Textbox(

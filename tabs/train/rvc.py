@@ -13,7 +13,14 @@ from core import (
     run_preprocess_script,
     start_train_script,
 )
-from rvc.configs.config import get_gpu_info, get_number_of_gpus, max_vram_gpu
+from rvc.configs.config import (
+    get_gpu_info,
+    get_number_of_gpus,
+    get_tpu_chip_count,
+    is_tpu_host,
+    max_vram_gpu,
+)
+from shared.tpu import DEFAULT_TPU_PAD_TO_FRAMES, is_tpu_spec
 from shared.utils import format_title
 from tabs.settings.sections.restart import (
     get_train_state,
@@ -261,6 +268,15 @@ def auto_enable_checkpointing():
 
 # Train Tab
 def rvc_train_tab():
+    tpu_host = is_tpu_host()
+    detected_tpu_chips = get_tpu_chip_count() if tpu_host else 0
+    tpu_chip_choices = (
+        sorted({1, detected_tpu_chips}) if detected_tpu_chips > 1 else [1]
+    )
+
+    def _targets_tpu(selected_device):
+        return is_tpu_spec(selected_device)
+
     def _preprocess_with_toast(
         model_name,
         dataset_path,
@@ -380,17 +396,29 @@ def rvc_train_tab():
 
                 with gr.Column():
                     gpu = gr.Textbox(
-                        label=i18n("GPU Number"),
+                        label=i18n("Device (GPU / TPU)"),
                         info=i18n(
-                            "Device for feature extraction and training. Enter 0 for one GPU, 0-1 for two, or tpu for TorchTPU."
+                            "Device for feature extraction and training. Enter 0 for one GPU, 0-1 for two GPUs, tpu (or tpu:0) for TorchTPU, or cpu."
                         ),
-                        placeholder=i18n("0 to ∞ separated by -, or tpu"),
+                        placeholder=i18n("0, 0-1, tpu, or cpu"),
                         value=str(get_number_of_gpus()),
                         interactive=True,
                     )
+                    tpu_chips = gr.Dropdown(
+                        label=i18n("TPU Chips"),
+                        info=i18n(
+                            "1 runs single-chip TorchTPU training directly; selecting all chips launches multi-chip DDP via torchrun and torch.tpu.distributed."
+                        ),
+                        choices=tpu_chip_choices,
+                        value=1,
+                        visible=tpu_host and detected_tpu_chips > 1,
+                        interactive=True,
+                    )
                     gr.Textbox(
-                        label=i18n("GPU Information"),
-                        info=i18n("The GPU information will be displayed here."),
+                        label=i18n("Accelerator Information"),
+                        info=i18n(
+                            "Detected GPU or TPU devices available for extraction and training."
+                        ),
                         value=get_gpu_info(),
                         interactive=False,
                     )
@@ -590,25 +618,35 @@ def rvc_train_tab():
             f0_method = gr.Radio(
                 label=i18n("Pitch extraction algorithm"),
                 info=i18n(
-                    "Pitch extraction algorithm to use for the audio conversion. The default algorithm is rmvpe, which is recommended for most cases."
+                    "Pitch extraction algorithm to use for training. The default is rmvpe (required on TorchTPU)."
                 ),
-                choices=[
-                    "swift",
-                    "rmvpe",
-                ],
+                choices=(
+                    ["rmvpe"]
+                    if tpu_host
+                    else [
+                        "swift",
+                        "rmvpe",
+                    ]
+                ),
                 value="rmvpe",
                 interactive=True,
             )
 
             embedder_model = gr.Radio(
                 label=i18n("Embedder Model"),
-                info=i18n("Model used for learning speaker embedding."),
-                choices=[
-                    "contentvec",
-                    "spin-v2",
-                ],
+                info=i18n(
+                    "Model used for learning speaker embedding. TorchTPU supports ContentVec."
+                ),
+                choices=(
+                    ["contentvec"]
+                    if tpu_host
+                    else [
+                        "contentvec",
+                        "spin-v2",
+                    ]
+                ),
                 value="contentvec",
-                interactive=True,
+                interactive=not tpu_host,
             )
         include_mutes = gr.Slider(
             0,
@@ -655,7 +693,7 @@ def rvc_train_tab():
                 step=1,
                 label=i18n("Batch Size"),
                 info=i18n(
-                    "Clips per GPU. For the same number of clips per step, use half the batch size on two GPUs."
+                    "Clips per device (GPU or TPU chip). For the same number of clips per step, divide by the number of devices."
                 ),
                 interactive=True,
             )
@@ -739,12 +777,13 @@ def rvc_train_tab():
                             "Cache the dataset in GPU memory to speed up the training process."
                         ),
                         value=False,
+                        visible=not tpu_host,
                         interactive=True,
                     )
                     checkpointing = gr.Checkbox(
                         label=i18n("Checkpointing"),
                         info=i18n(
-                            "Enables memory-efficient training. This reduces VRAM usage at the cost of slower training speed. It is useful for GPUs with limited memory (e.g., <6GB VRAM) or when training with a batch size larger than what your GPU can normally accommodate."
+                            "Enables memory-efficient training. Reduces accelerator memory usage at the cost of slower training speed. Useful when memory is limited or when training with larger batch sizes."
                         ),
                         value=auto_enable_checkpointing(),
                         interactive=True,
@@ -870,21 +909,25 @@ def rvc_train_tab():
                     step=1,
                     label=i18n("Gradient Accumulation Steps"),
                     info=i18n(
-                        "Accumulates this many micro-batches per optimizer step, skipping intermediate DDP gradient syncs to improve multi-GPU scaling on PCIe."
+                        "Accumulates this many micro-batches per optimizer step, skipping intermediate DDP gradient syncs to improve multi-device scaling."
                     ),
                     interactive=True,
                 )
                 ddp_reduce_dtype = gr.Radio(
                     label=i18n("DDP Gradient Precision"),
                     info=i18n(
-                        "Gradient communication precision for multi-GPU training. Auto uses BF16 on Ampere+ GPUs and safe FP16 on older CUDA GPUs during mixed-precision runs."
+                        "Gradient communication precision for multi-device training. Auto uses BF16 on TPU and Ampere+ GPUs during mixed-precision runs."
                     ),
-                    choices=["auto", "bf16", "fp16", "fp32"],
+                    choices=(
+                        ["auto", "bf16", "fp32"]
+                        if tpu_host
+                        else ["auto", "bf16", "fp16", "fp32"]
+                    ),
                     value="auto",
                     interactive=True,
                 )
             with gr.Accordion(
-                i18n("Linux CUDA performance"), open=False, visible=sys.platform.startswith("linux")
+                i18n("Linux CUDA / TPU performance"), open=False, visible=sys.platform.startswith("linux")
             ):
                 torch_compile = gr.Radio(
                     label=i18n("Selective torch.compile"),
@@ -895,17 +938,24 @@ def rvc_train_tab():
                         (i18n("Both"), "both"),
                     ],
                     value="off",
-                    info=i18n("Compiles fixed-length audio operations. The first steps can take several minutes."),
+                    info=i18n(
+                        "Compiles fixed-length audio operations (TorchInductor on Linux CUDA, TorchTPU on Linux TPU). The first steps can take several minutes."
+                    ),
                 )
                 cuda_graphs = gr.Checkbox(
                     label=i18n("CUDA Graphs"),
                     value=False,
+                    visible=not tpu_host,
                     interactive=False,
                     info=i18n("Requests lower launch overhead for compiled modules. Can increase VRAM usage."),
                 )
                 torch_compile.change(
-                    fn=lambda target: gr.Checkbox(interactive=target != "off", value=False),
-                    inputs=torch_compile,
+                    fn=lambda target, selected_device: gr.Checkbox(
+                        interactive=(target != "off" and not _targets_tpu(selected_device)),
+                        value=False,
+                        visible=not _targets_tpu(selected_device),
+                    ),
+                    inputs=[torch_compile, gpu],
                     outputs=cuda_graphs,
                     queue=False,
                 )
@@ -913,28 +963,32 @@ def rvc_train_tab():
                     pad_to_frames = gr.Dropdown(
                         label=i18n("Pad to a multiple of frames"),
                         choices=[0, 8, 16, 32, 64, 128],
-                        value=0,
-                        info=i18n("Use fewer input shapes at the cost of extra padding. 0 disables padding alignment (TPU defaults to 128)."),
+                        value=DEFAULT_TPU_PAD_TO_FRAMES if tpu_host else 0,
+                        info=i18n("Use fewer input shapes at the cost of extra padding. 0 disables padding alignment on GPU (TPU defaults to 128)."),
                     )
                     cudnn_benchmark = gr.Checkbox(
                         label=i18n("cuDNN autotuning"),
                         value=False,
+                        visible=not tpu_host,
                         info=i18n("Tests convolution algorithms for each new shape. Works best with repeated shapes."),
                     )
                     allow_tf32 = gr.Checkbox(
                         label=i18n("Allow TF32"),
                         value=False,
+                        visible=not tpu_host,
                         info=i18n("Uses reduced precision for eligible FP32 operations on Ampere and newer GPUs."),
                     )
                 with gr.Row():
                     ddp_autotune = gr.Checkbox(
                         label=i18n("Tune DDP bucket size"),
                         value=False,
+                        visible=not tpu_host,
                         info=i18n("Runs short multi-GPU trials before training and uses the fastest bucket size."),
                     )
                     nccl_diagnostics = gr.Checkbox(
                         label=i18n("NCCL diagnostics"),
                         value=False,
+                        visible=not tpu_host,
                         info=i18n("Prints GPU topology and communication details to the training console."),
                     )
             with gr.Row():
@@ -1012,6 +1066,7 @@ def rvc_train_tab():
                 diagnostics,
                 use_v3_disc,
                 use_multiscale_mel,
+                chips,
             ) = args
             message = start_train_script(
                 *arguments,
@@ -1036,6 +1091,7 @@ def rvc_train_tab():
                 grad_clip_norm=clip_norm if clip_norm is not None else 0.0,
                 v3_discriminator=use_v3_disc,
                 multiscale_mel_loss=use_multiscale_mel,
+                tpu_chips=int(chips or 1),
             )
             gr.Info(message)
             return training_ui_state(args[0])
@@ -1164,7 +1220,8 @@ def rvc_train_tab():
                 else:
                     return gr.update(visible=pretrained), gr.update(visible=pretrained)
 
-            def toggle_version(version):
+            def toggle_version(version, selected_device):
+                use_tpu = _targets_tpu(selected_device)
                 if version == "v1":
                     return (
                         gr.update(
@@ -1195,10 +1252,53 @@ def rvc_train_tab():
                         visible=True,
                     ),
                     gr.update(
-                        choices=["contentvec", "spin-v2"],
+                        choices=["contentvec"] if use_tpu else ["contentvec", "spin-v2"],
                         value="contentvec",
-                        interactive=True,
+                        interactive=not use_tpu,
                     ),
+                )
+
+            def toggle_device(selected_device, version, compile_target):
+                use_tpu = _targets_tpu(selected_device)
+                return (
+                    gr.update(
+                        visible=use_tpu and detected_tpu_chips > 1,
+                        value=1,
+                    ),
+                    gr.update(
+                        choices=["rmvpe"] if use_tpu else ["swift", "rmvpe"],
+                        value="rmvpe",
+                    ),
+                    gr.update(
+                        choices=(
+                            ["contentvec"]
+                            if (use_tpu or version == "v1")
+                            else ["contentvec", "spin-v2"]
+                        ),
+                        value="contentvec",
+                        interactive=not (use_tpu or version == "v1"),
+                    ),
+                    gr.update(visible=not use_tpu, value=False),
+                    gr.update(
+                        choices=(
+                            ["auto", "bf16", "fp32"]
+                            if use_tpu
+                            else ["auto", "bf16", "fp16", "fp32"]
+                        ),
+                        value="auto",
+                    ),
+                    gr.update(
+                        visible=not use_tpu,
+                        interactive=(not use_tpu and compile_target != "off"),
+                        value=False,
+                    ),
+                    gr.update(
+                        value=DEFAULT_TPU_PAD_TO_FRAMES if use_tpu else 0,
+                    ),
+                    gr.update(visible=not use_tpu, value=False),
+                    gr.update(visible=not use_tpu, value=False),
+                    gr.update(visible=not use_tpu, value=False),
+                    gr.update(visible=not use_tpu, value=False),
                 )
 
             def toggle_vocoder(vocoder):
@@ -1289,8 +1389,26 @@ def rvc_train_tab():
             )
             model_version.change(
                 fn=toggle_version,
-                inputs=[model_version],
+                inputs=[model_version, gpu],
                 outputs=[sampling_rate, vocoder, embedder_model],
+            )
+            gpu.change(
+                fn=toggle_device,
+                inputs=[gpu, model_version, torch_compile],
+                outputs=[
+                    tpu_chips,
+                    f0_method,
+                    embedder_model,
+                    cache_dataset_in_gpu,
+                    ddp_reduce_dtype,
+                    cuda_graphs,
+                    pad_to_frames,
+                    cudnn_benchmark,
+                    allow_tf32,
+                    ddp_autotune,
+                    nccl_diagnostics,
+                ],
+                queue=False,
             )
             vocoder.change(
                 fn=toggle_vocoder,
@@ -1389,6 +1507,7 @@ def rvc_train_tab():
                     nccl_diagnostics,
                     v3_discriminator,
                     multiscale_mel_loss,
+                    tpu_chips,
                 ],
                 outputs=training_outputs,
             ).then(**wake_training_timer)

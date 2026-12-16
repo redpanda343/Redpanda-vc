@@ -2,6 +2,8 @@ import glob
 import importlib.util
 import math
 import os
+import re
+import subprocess
 from contextlib import contextmanager, nullcontext
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -66,6 +68,67 @@ def is_tpu_device(dev):
     return dev_type == "tpu"
 
 
+def _probe_tpu_info_chips():
+    """Query tpu_info without opening TPU devices or initializing PJRT."""
+    try:
+        from tpu_info import device as tpu_info_device
+
+        chip_type, count = tpu_info_device.get_local_chips()
+        count = int(count or 0)
+        if count <= 0:
+            return None, 0, None
+        val = getattr(chip_type, "value", chip_type)
+        name = getattr(val, "name", None) or getattr(chip_type, "name", None)
+        if not name and chip_type is not None:
+            name = str(chip_type)
+        hbm_gib = getattr(val, "hbm_gib", None)
+        if hbm_gib is not None:
+            try:
+                hbm_gib = int(round(float(hbm_gib)))
+            except (TypeError, ValueError):
+                hbm_gib = None
+        return name, count, hbm_gib
+    except Exception:
+        return None, 0, None
+
+
+def _count_local_tpu_dev_nodes():
+    accel_nodes = [
+        p
+        for p in glob.glob("/dev/accel*")
+        if re.fullmatch(r"accel\d+", os.path.basename(p))
+    ]
+    if accel_nodes:
+        return len(accel_nodes)
+    vfio_nodes = [
+        p
+        for p in glob.glob("/dev/vfio/[0-9]*")
+        if os.path.basename(p).isdigit()
+    ]
+    return len(vfio_nodes)
+
+
+def _chips_from_env():
+    bounds = os.environ.get("TPU_CHIPS_PER_HOST_BOUNDS", "").strip()
+    if bounds:
+        parts = [p.strip() for p in re.split(r"[,xX]", bounds) if p.strip()]
+        if parts and all(p.isdigit() for p in parts):
+            prod = math.prod(int(p) for p in parts)
+            if prod > 0:
+                return prod
+    accel_type = (
+        os.environ.get("TPU_ACCELERATOR_TYPE")
+        or os.environ.get("ACCELERATOR_TYPE")
+        or ""
+    ).strip()
+    match = re.search(r"-(\d+)$", accel_type)
+    if match:
+        val = int(match.group(1))
+        if val > 0:
+            return val
+    return 0
+
+
 def tpu_available():
     if not torch_tpu_installed():
         return False
@@ -84,15 +147,137 @@ def tpu_available():
         )
     ):
         return True
-    if glob.glob("/dev/accel*") or glob.glob("/dev/vfio/[0-9]*"):
+    if _count_local_tpu_dev_nodes() > 0:
         return True
-    if hasattr(torch, "accelerator"):
+    _, probed_count, _ = _probe_tpu_info_chips()
+    if probed_count > 0:
+        return True
+    if (
+        os.environ.get("RVC_TPU_DISABLE_AUTOLOAD") != "1"
+        and hasattr(torch, "accelerator")
+    ):
         try:
             acc = torch.accelerator.current_accelerator(check_available=True)
             return acc is not None and acc.type == "tpu"
         except Exception:
             return False
     return False
+
+
+def detect_local_tpu_chips():
+    """Return (chip_name, chip_count, hbm_gib) without initializing PJRT."""
+    if not torch_tpu_installed():
+        return None, 0, None
+    name, count, hbm_gib = _probe_tpu_info_chips()
+    if count > 0:
+        return name, count, hbm_gib
+    if not tpu_available():
+        return None, 0, None
+
+    accel_type = (
+        os.environ.get("TPU_ACCELERATOR_TYPE")
+        or os.environ.get("ACCELERATOR_TYPE")
+        or ""
+    ).strip()
+    if accel_type:
+        name = re.sub(r"-\d+$", "", accel_type) or accel_type
+
+    dev_count = _count_local_tpu_dev_nodes()
+    env_count = _chips_from_env()
+    count = dev_count or env_count or 1
+    return name, count, None
+
+
+def get_tpu_info():
+    """Human-readable TPU summary for WebUI/CLI display (safe in parent process)."""
+    chip_name, chip_count, hbm_gib = detect_local_tpu_chips()
+    if chip_count <= 0:
+        return "TPU (TorchTPU)"
+    label = f"TPU {chip_name}" if chip_name else "TPU"
+    chip_word = "chip" if chip_count == 1 else "chips"
+    details = [f"{chip_count} {chip_word}"]
+    if hbm_gib:
+        details.append(f"{hbm_gib} GB HBM" + (" each" if chip_count > 1 else ""))
+    return f"{label} ({', '.join(details)}) [TorchTPU]"
+
+
+def is_tpu_spec(device_spec, cuda_available=None):
+    """Return True if device_spec resolves to TorchTPU for extraction/training."""
+    lower = str(device_spec if device_spec is not None else "").strip().lower()
+    if lower == "cpu":
+        return False
+    if lower == "tpu" or lower.startswith("tpu:"):
+        return True
+    if cuda_available is None:
+        cuda_available = torch.cuda.is_available()
+    return (not cuda_available) and tpu_available()
+
+
+def subprocess_env(use_tpu=False, base_env=None, cache_dir=None):
+    """Build a child-process env that cleanly re-enables TorchTPU when needed."""
+    env = dict(os.environ if base_env is None else base_env)
+    if not use_tpu:
+        return env
+    env.pop("RVC_TPU_DISABLE_AUTOLOAD", None)
+    env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "1"
+    mode = env.get("RVC_TPU_MODE", "defer_and_fuse").strip().lower()
+    if mode == "defer_and_fuse":
+        env.setdefault("TORCH_TPU_DEFER_AND_FUSE", "1")
+    elif mode == "eager":
+        env.setdefault("TORCH_TPU_DEFER_AND_FUSE", "0")
+    env.setdefault(
+        "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
+        cache_dir or DEFAULT_TPU_CACHE_DIR,
+    )
+    return env
+
+
+def parse_tpu_distributed_env_output(output):
+    """Parse KEY=VALUE lines printed by `python -m torch.tpu.distributed`."""
+    parsed = {}
+    for raw_line in (output or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if not key or not key.isidentifier():
+            continue
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        # Let torchrun own per-worker rank variables.
+        if key in {"RANK", "LOCAL_RANK", "LOCAL_WORLD_SIZE"}:
+            continue
+        parsed[key] = value
+    return parsed
+
+
+def collect_tpu_distributed_env(python_executable, base_env=None):
+    """Populate TorchTPU topology env vars via `python -m torch.tpu.distributed`."""
+    env = subprocess_env(use_tpu=True, base_env=base_env)
+    result = subprocess.run(
+        [python_executable, "-m", "torch.tpu.distributed"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if result.returncode != 0:
+        if env.get("TORCH_TPU_TOPOLOGY"):
+            return env
+        detail = (result.stderr or result.stdout or "").strip()
+        raise RuntimeError(
+            "Failed to initialize multi-chip TPU topology via "
+            f"`{python_executable} -m torch.tpu.distributed`: {detail or f'exit code {result.returncode}'}"
+        )
+    for key, value in parse_tpu_distributed_env_output(result.stdout).items():
+        env.setdefault(key, value)
+    return env
 
 
 _CONFIGURED_PID = None

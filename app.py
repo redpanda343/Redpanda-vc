@@ -1,7 +1,14 @@
 # Make sure the config file exists
+import importlib.util
 import os
 import shutil
 import sys
+
+# Keep the long-lived WebUI server off the TPU hardware lock so extraction and
+# training subprocesses can acquire the TPU cleanly without PJRT contention.
+if importlib.util.find_spec("torch_tpu") is not None:
+    os.environ.setdefault("RVC_TPU_DISABLE_AUTOLOAD", "1")
+    os.environ.setdefault("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
 
 
 if __name__ == "__main__":
