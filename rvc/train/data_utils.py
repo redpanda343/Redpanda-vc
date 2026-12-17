@@ -2,9 +2,8 @@ import numpy as np
 import torch
 import torch.utils.data
 
-from rvc.train.dataset_progress import DatasetProgress
 from rvc.train.mel_processing import spectrogram_torch
-from rvc.train.training_cache import TrainingCache, audio_frames
+from rvc.train.training_cache import TrainingCache, scan_audio_metadata
 from rvc.train.utils import load_filepaths_and_text, load_wav_to_torch
 
 
@@ -50,19 +49,23 @@ class TextAudioLoaderMultiNSFsid(torch.utils.data.Dataset):
         Filters audio paths and text pairs based on text length.
         """
         audiopaths_and_text_new = []
-        lengths = []
-        seen_frames = {}
-        rows = DatasetProgress(self.audiopaths_and_text, "Scanning audio headers", enabled=show_progress)
-        for audiopath, text, pitch, pitchf, dv in rows:
+        row_counts = {}
+        for audiopath, text, pitch, pitchf, dv in self.audiopaths_and_text:
             if self.min_text_len <= len(text) and len(text) <= self.max_text_len:
                 audiopaths_and_text_new.append([audiopath, text, pitch, pitchf, dv])
-                length = seen_frames.get(audiopath)
-                if length is None:
-                    length = audio_frames(audiopath, self.hop_length, self.sample_rate)
-                    seen_frames[audiopath] = length
-                lengths.append(min(length, self.max_sample_frames))
+                row_counts[audiopath] = row_counts.get(audiopath, 0) + 1
+        scanned = scan_audio_metadata(
+            list(row_counts),
+            self.hop_length,
+            self.sample_rate,
+            desc="Scanning audio headers",
+            total=len(audiopaths_and_text_new),
+            row_counts=row_counts,
+            enabled=show_progress,
+        )
+        max_frames = self.max_sample_frames
         self.audiopaths_and_text = audiopaths_and_text_new
-        self.lengths = lengths
+        self.lengths = [min(scanned[row[0]][0], max_frames) for row in audiopaths_and_text_new]
 
     def get_sid(self, sid):
         """

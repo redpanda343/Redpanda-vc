@@ -5,6 +5,7 @@ The original audio and NumPy files remain authoritative.
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import io
 import json
@@ -26,6 +27,10 @@ else:
 SHARD_BYTES = 512 * 1024**2
 _OPEN_RDONLY = os.O_RDONLY | getattr(os, "O_BINARY", 0)
 _HEADER_PROBE_BYTES = 128
+_SCAN_THREAD_THRESHOLD = 256
+_SCAN_CHUNK_SIZE = 256
+_SCAN_MAX_WORKERS = 32
+_UNIFORM_WAV_MIN_FILES = 17
 # Offsets into filelist.txt, audio metadata, and optional packed record location.
 ROW = np.dtype([
     ("start", "<i8"), ("end", "<i8"), ("speaker", "<i8"), ("frames", "<i8"),
@@ -34,36 +39,45 @@ ROW = np.dtype([
 ])
 
 
+def _parse_wav_layout(head, file_size, sample_rate, path):
+    """Return (data_offset, data_bytes, block_align) for standard mono PCM_16/FLOAT WAV."""
+    end = len(head)
+    if end < 44 or head[:4] != b"RIFF" or head[8:12] != b"WAVE":
+        return None
+    pos = 12
+    fmt_ok = False
+    block_align = 0
+    while pos + 8 <= end:
+        cid = head[pos:pos + 4]
+        csize = struct.unpack_from("<I", head, pos + 4)[0]
+        pos += 8
+        if cid == b"fmt " and csize >= 16 and pos + 16 <= end:
+            audio_fmt, channels, sr, _, block_align, bits = struct.unpack_from(
+                "<HHIIHH", head, pos
+            )
+            if (audio_fmt == 1 and bits == 16 and block_align == 2) or (
+                audio_fmt == 3 and bits == 32 and block_align == 4
+            ):
+                if sr != sample_rate or channels != 1:
+                    raise ValueError(f"Expected mono audio at {sample_rate} Hz in {path}")
+                fmt_ok = True
+            else:
+                return None
+        elif cid == b"data" and fmt_ok:
+            if csize != 0xFFFFFFFF and pos + csize <= file_size:
+                return pos, csize, block_align
+            return None
+        pos += csize + (csize & 1)
+    return None
+
+
 def _parse_audio_frames(head, file_size, hop, sample_rate, path):
     """Fast header parser for standard mono WAV (PCM_16/FLOAT) and FLAC."""
-    end = len(head)
-    if end >= 44 and head[:4] == b"RIFF" and head[8:12] == b"WAVE":
-        pos = 12
-        fmt_ok = False
-        block_align = 0
-        while pos + 8 <= end:
-            cid = head[pos:pos + 4]
-            csize = struct.unpack_from("<I", head, pos + 4)[0]
-            pos += 8
-            if cid == b"fmt " and csize >= 16 and pos + 16 <= end:
-                audio_fmt, channels, sr, _, block_align, bits = struct.unpack_from(
-                    "<HHIIHH", head, pos
-                )
-                if (audio_fmt == 1 and bits == 16 and block_align == 2) or (
-                    audio_fmt == 3 and bits == 32 and block_align == 4
-                ):
-                    if sr != sample_rate or channels != 1:
-                        raise ValueError(f"Expected mono audio at {sample_rate} Hz in {path}")
-                    fmt_ok = True
-                else:
-                    return None
-            elif cid == b"data" and fmt_ok:
-                if csize != 0xFFFFFFFF and pos + csize <= file_size:
-                    return (csize // block_align) // hop
-                return None
-            pos += csize + (csize & 1)
-        return None
-    if end >= 26 and head[:4] == b"fLaC" and (head[4] & 0x7F) == 0 and head[5:8] == b"\x00\x00\x22":
+    wav = _parse_wav_layout(head, file_size, sample_rate, path)
+    if wav is not None:
+        _, data_bytes, block_align = wav
+        return (data_bytes // block_align) // hop
+    if len(head) >= 26 and head[:4] == b"fLaC" and (head[4] & 0x7F) == 0 and head[5:8] == b"\x00\x00\x22":
         packed = struct.unpack_from(">Q", head, 18)[0]
         sr = (packed >> 44) & 0xFFFFF
         channels = ((packed >> 41) & 0x7) + 1
@@ -101,6 +115,166 @@ def audio_frames_and_stat(path, hop, sample_rate):
 
 def audio_frames(path, hop, sample_rate):
     return audio_frames_and_stat(path, hop, sample_rate)[0]
+
+
+def _probe_uniform_wav_layout(path, sample_rate):
+    """Return (header_bytes, block_align) if path is a pure header+data mono WAV."""
+    fd = os.open(path, _OPEN_RDONLY)
+    try:
+        st = os.fstat(fd)
+        head = os.read(fd, _HEADER_PROBE_BYTES)
+    finally:
+        os.close(fd)
+    wav = _parse_wav_layout(head, st.st_size, sample_rate, path)
+    if wav is None:
+        return None
+    data_offset, data_bytes, block_align = wav
+    if data_offset + data_bytes != st.st_size:
+        return None
+    return data_offset, block_align
+
+
+def _detect_uniform_wav_layouts(paths, sample_rate):
+    """Detect directories whose WAV files all share one fixed header+data layout.
+
+    Knowing (header_bytes, block_align) lets large WAV scans compute frame counts
+    from os.stat() alone, avoiding hundreds of thousands of random data-block reads
+    on cloud persistent disks.
+    """
+    by_dir = {}
+    for path in paths:
+        by_dir.setdefault(os.path.dirname(path), []).append(path)
+    layouts = {}
+    for directory, members in by_dir.items():
+        if len(members) < _UNIFORM_WAV_MIN_FILES:
+            continue
+        if not all(p.lower().endswith(".wav") for p in members):
+            continue
+        last = len(members) - 1
+        sample_indices = sorted({0, last // 4, last // 2, (3 * last) // 4, last})
+        probed = None
+        uniform = True
+        for idx in sample_indices:
+            layout = _probe_uniform_wav_layout(members[idx], sample_rate)
+            if layout is None or (probed is not None and layout != probed):
+                uniform = False
+                break
+            probed = layout
+        if uniform and probed is not None:
+            layouts[directory] = probed
+    return layouts
+
+
+def _order_by_inode(paths):
+    """Order unique paths by (directory, inode) so stat/open reads inode tables sequentially."""
+    if len(paths) <= _SCAN_THREAD_THRESHOLD:
+        return list(paths)
+    by_dir = {}
+    for path in paths:
+        by_dir.setdefault(os.path.dirname(path), []).append(path)
+    ordered = []
+    for directory in sorted(by_dir):
+        members = by_dir[directory]
+        inodes = {}
+        try:
+            with os.scandir(directory or ".") as entries:
+                for entry in entries:
+                    inodes[entry.name] = entry.inode()
+        except OSError:
+            pass
+        if inodes:
+            members.sort(key=lambda p: (inodes.get(os.path.basename(p), 0), p))
+        else:
+            members.sort()
+        ordered.extend(members)
+    return ordered
+
+
+def scan_audio_metadata(unique_paths, hop, sample_rate, *, desc, total, row_counts=None, enabled=True):
+    """Scan unique audio paths in inode order using concurrent I/O and stat-only WAV fast path.
+
+    Returns a dict mapping each path to (frames, mtime_ns, size).
+    """
+    ordered = _order_by_inode(unique_paths)
+    layouts = _detect_uniform_wav_layouts(ordered, sample_rate)
+
+    def scan_one(path):
+        layout = layouts.get(os.path.dirname(path))
+        if layout is not None:
+            header_bytes, block_align = layout
+            st = os.stat(path)
+            payload = st.st_size - header_bytes
+            if payload >= 0 and payload % block_align == 0:
+                return path, (payload // block_align) // hop, st.st_mtime_ns, st.st_size
+        frames, mtime_ns, size = audio_frames_and_stat(path, hop, sample_rate)
+        return path, frames, mtime_ns, size
+
+    def scan_chunk(chunk):
+        return [scan_one(path) for path in chunk]
+
+    results = {}
+    with DatasetProgress(None, desc, total=total, enabled=enabled) as bar:
+        if len(ordered) <= _SCAN_THREAD_THRESHOLD:
+            for path in ordered:
+                p, frames, mtime_ns, size = scan_one(path)
+                results[p] = (frames, mtime_ns, size)
+                bar.update(row_counts[p] if row_counts is not None else 1)
+        else:
+            chunks = [
+                ordered[i:i + _SCAN_CHUNK_SIZE]
+                for i in range(0, len(ordered), _SCAN_CHUNK_SIZE)
+            ]
+            workers = min(_SCAN_MAX_WORKERS, len(chunks))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for batch in pool.map(scan_chunk, chunks):
+                    done = 0
+                    for p, frames, mtime_ns, size in batch:
+                        results[p] = (frames, mtime_ns, size)
+                        done += row_counts[p] if row_counts is not None else 1
+                    bar.update(done)
+    return results
+
+
+def _stat_paths(unique_paths, *, desc, total, row_counts=None, enabled=True):
+    """Stat unique paths in inode order with concurrent I/O for large datasets."""
+    ordered = _order_by_inode(unique_paths)
+
+    def stat_chunk(chunk):
+        out = []
+        for path in chunk:
+            try:
+                st = os.stat(path)
+            except OSError:
+                out.append((path, None))
+            else:
+                out.append((path, (st.st_mtime_ns, st.st_size)))
+        return out
+
+    results = {}
+    with DatasetProgress(None, desc, total=total, enabled=enabled) as bar:
+        if len(ordered) <= _SCAN_THREAD_THRESHOLD:
+            for path in ordered:
+                try:
+                    st = os.stat(path)
+                except OSError:
+                    results[path] = None
+                else:
+                    results[path] = (st.st_mtime_ns, st.st_size)
+                bar.update(row_counts[path] if row_counts is not None else 1)
+        else:
+            chunks = [
+                ordered[i:i + _SCAN_CHUNK_SIZE]
+                for i in range(0, len(ordered), _SCAN_CHUNK_SIZE)
+            ]
+            workers = min(_SCAN_MAX_WORKERS, len(chunks))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for batch in pool.map(stat_chunk, chunks):
+                    done = 0
+                    for path, meta in batch:
+                        results[path] = meta
+                        done += row_counts[path] if row_counts is not None else 1
+                    bar.update(done)
+    return results
 
 
 def _manifest_key(path, hop, rate):
@@ -147,58 +321,70 @@ def _matches(table, path, packed):
     expected = len(table)
     n = 4 if packed else 1
     label = "Validating training shards" if packed else "Validating dataset cache"
-    seen = {}
     if n == 1:
+        audio_paths = []
+        row_counts = {}
+        with path.open("r", encoding="utf-8") as f:
+            for line in f:
+                audio_path = line.partition("|")[0].strip()
+                audio_paths.append(audio_path)
+                row_counts[audio_path] = row_counts.get(audio_path, 0) + 1
+        if len(audio_paths) != expected:
+            return False
+        stats = _stat_paths(
+            list(row_counts), desc=label, total=expected, row_counts=row_counts
+        )
         mtimes0 = table["mtime"][:, 0].tolist()
         sizes0 = table["size"][:, 0].tolist()
-        with path.open("r", encoding="utf-8") as f:
-            rows = DatasetProgress(f, label, total=expected)
-            count = 0
-            for i, line in enumerate(rows):
-                if i >= expected:
-                    return False
-                audio_path = line.partition("|")[0].strip()
-                cached = seen.get(audio_path)
-                if cached is None:
-                    try:
-                        st = os.stat(audio_path)
-                    except OSError:
-                        return False
-                    cached = (st.st_mtime_ns, st.st_size)
-                    seen[audio_path] = cached
-                if cached[0] != mtimes0[i] or cached[1] != sizes0[i]:
-                    return False
-                count += 1
-        return count == expected
-
-    mtimes = table["mtime"].tolist()
-    sizes = table["size"].tolist()
-    with path.open("r", encoding="utf-8") as f:
-        rows = DatasetProgress(f, label, total=expected)
-        count = 0
-        for i, line in enumerate(rows):
-            if i >= expected:
+        for i, audio_path in enumerate(audio_paths):
+            meta = stats.get(audio_path)
+            if meta is None or meta[0] != mtimes0[i] or meta[1] != sizes0[i]:
                 return False
+        return True
+
+    row_paths = []
+    unique_paths = {}
+    with path.open("r", encoding="utf-8") as f:
+        for line in f:
             parts = line.strip().split("|")
             if len(parts) != 5:
                 return False
+            sources = tuple(parts[:4])
+            row_paths.append(sources)
+            for src in sources:
+                unique_paths[src] = None
+    if len(row_paths) != expected:
+        return False
+    if len(unique_paths) <= _SCAN_THREAD_THRESHOLD:
+        mtimes = table["mtime"].tolist()
+        sizes = table["size"].tolist()
+        seen = {}
+        with DatasetProgress(row_paths, label, total=expected) as bar:
+            for i, sources in enumerate(bar):
+                row_mtimes = mtimes[i]
+                row_sizes = sizes[i]
+                for j, src in enumerate(sources):
+                    cached = seen.get(src)
+                    if cached is None:
+                        try:
+                            st = os.stat(src)
+                        except OSError:
+                            return False
+                        cached = (st.st_mtime_ns, st.st_size)
+                        seen[src] = cached
+                    if cached[0] != row_mtimes[j] or cached[1] != row_sizes[j]:
+                        return False
+    else:
+        stats = _stat_paths(list(unique_paths), desc=label, total=len(unique_paths))
+        mtimes = table["mtime"].tolist()
+        sizes = table["size"].tolist()
+        for i, sources in enumerate(row_paths):
             row_mtimes = mtimes[i]
             row_sizes = sizes[i]
-            for j in range(4):
-                src = parts[j]
-                cached = seen.get(src)
-                if cached is None:
-                    try:
-                        st = os.stat(src)
-                    except OSError:
-                        return False
-                    cached = (st.st_mtime_ns, st.st_size)
-                    seen[src] = cached
-                if cached[0] != row_mtimes[j] or cached[1] != row_sizes[j]:
+            for j, src in enumerate(sources):
+                meta = stats.get(src)
+                if meta is None or meta[0] != row_mtimes[j] or meta[1] != row_sizes[j]:
                     return False
-            count += 1
-    if count != expected:
-        return False
     return _shards_match(table, path)
 
 
@@ -232,53 +418,65 @@ def _build(path, target, hop, rate, pack=False):
     sizes_col = table["size"]
     shards_col = table["shard"]
     offsets_col = table["offset"]
-    shard = None
-    shard_id = -1
-    seen_audio = {}
     label = "Packing training shards" if pack else "Building dataset cache"
-    with DatasetProgress(_rows(path), label, total=count) as rows, ExitStack() as stack:
-        for i, (start, end, paths, speaker) in enumerate(rows):
+
+    if not pack:
+        audio_paths = [None] * count
+        row_counts = {}
+        for i, (start, end, paths, speaker) in enumerate(_rows(path)):
             starts[i] = start
             ends[i] = end
             speakers[i] = speaker
             path_lens[i] = len(paths[1])
-            if not pack:
-                audio_path = paths[0]
-                cached = seen_audio.get(audio_path)
-                if cached is None:
-                    cached = audio_frames_and_stat(audio_path, hop, rate)
-                    seen_audio[audio_path] = cached
-                frames_col[i] = cached[0]
-                mtimes_col[i, 0] = cached[1]
-                sizes_col[i, 0] = cached[2]
-                continue
-
-            blobs = []
-            mtimes = []
-            sizes = []
-            for source in paths:
-                raw, mtime_ns, size = _read_file_and_stat(source)
-                blobs.append(raw)
-                mtimes.append(mtime_ns)
-                sizes.append(size)
-            audio_raw = blobs[0]
-            frames = _parse_audio_frames(
-                audio_raw[:_HEADER_PROBE_BYTES], sizes[0], hop, rate, paths[0]
-            )
-            if frames is None:
-                frames = _sf_audio_frames(paths[0], hop, rate, file_size=sizes[0])
-            frames_col[i] = frames
-            mtimes_col[i] = mtimes
-            sizes_col[i] = sizes
-            total_size = sum(sizes)
-            if shard is None or shard.tell() + total_size > SHARD_BYTES:
-                stack.close()
-                shard_id += 1
-                shard = stack.enter_context((target.parent / f"{shard_id}.bin").open("wb"))
-            shards_col[i] = shard_id
-            offsets_col[i] = shard.tell()
-            for raw in blobs:
-                shard.write(raw)
+            audio_path = paths[0]
+            audio_paths[i] = audio_path
+            row_counts[audio_path] = row_counts.get(audio_path, 0) + 1
+        scanned = scan_audio_metadata(
+            list(row_counts), hop, rate, desc=label, total=count, row_counts=row_counts
+        )
+        mtimes0 = np.empty(count, dtype="<i8")
+        sizes0 = np.empty(count, dtype="<i8")
+        frames_arr = np.empty(count, dtype="<i8")
+        for i, audio_path in enumerate(audio_paths):
+            frames_arr[i], mtimes0[i], sizes0[i] = scanned[audio_path]
+        frames_col[:] = frames_arr
+        mtimes_col[:, 0] = mtimes0
+        sizes_col[:, 0] = sizes0
+    else:
+        shard = None
+        shard_id = -1
+        with DatasetProgress(_rows(path), label, total=count) as rows, ExitStack() as stack:
+            for i, (start, end, paths, speaker) in enumerate(rows):
+                starts[i] = start
+                ends[i] = end
+                speakers[i] = speaker
+                path_lens[i] = len(paths[1])
+                blobs = []
+                mtimes = []
+                sizes = []
+                for source in paths:
+                    raw, mtime_ns, size = _read_file_and_stat(source)
+                    blobs.append(raw)
+                    mtimes.append(mtime_ns)
+                    sizes.append(size)
+                audio_raw = blobs[0]
+                frames = _parse_audio_frames(
+                    audio_raw[:_HEADER_PROBE_BYTES], sizes[0], hop, rate, paths[0]
+                )
+                if frames is None:
+                    frames = _sf_audio_frames(paths[0], hop, rate, file_size=sizes[0])
+                frames_col[i] = frames
+                mtimes_col[i] = mtimes
+                sizes_col[i] = sizes
+                total_size = sum(sizes)
+                if shard is None or shard.tell() + total_size > SHARD_BYTES:
+                    stack.close()
+                    shard_id += 1
+                    shard = stack.enter_context((target.parent / f"{shard_id}.bin").open("wb"))
+                shards_col[i] = shard_id
+                offsets_col[i] = shard.tell()
+                for raw in blobs:
+                    shard.write(raw)
     # A reader should never see a partially written index.
     with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as f:
         temp = Path(f.name)

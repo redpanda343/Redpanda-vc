@@ -1,6 +1,7 @@
 import copy
 import io
 import json
+import os
 import pickle
 import tempfile
 import unittest
@@ -18,7 +19,12 @@ from rvc.train.process import index_features
 from rvc.train.process.extract_model import extract_model
 from rvc.train.tpu_optimizer import masked_adamw_step
 from rvc.train.train import BUCKET_BOUNDARIES, Trainer, parse_arguments
-from rvc.train.training_cache import TrainingCache, audio_frames, pack_experiment
+from rvc.train.training_cache import (
+    TrainingCache,
+    audio_frames,
+    pack_experiment,
+    scan_audio_metadata,
+)
 from rvc.train.utils import HParams, load_checkpoint
 from shared.extract.preparing_files import generate_filelist
 from shared.preprocess.preprocess import speaker_ids
@@ -438,3 +444,71 @@ class LargeTrainingTests(unittest.TestCase):
         # lo - 1 and lo are <= lo (excluded), hi + 1 is > hi (excluded).
         included = sorted(idx for bucket in sampler.buckets for idx in bucket)
         self.assertEqual(included, [2, 3, 4, 5, 6])
+
+    def test_uniform_wav_stat_only_and_mixed_fallback(self):
+        hop, sr = 240, 24000
+        # 1) Uniform FLOAT WAV folder (> _UNIFORM_WAV_MIN_FILES) uses stat-only after 5 probes.
+        uniform_dir = self.base / "uniform_float"
+        uniform_dir.mkdir()
+        uniform_paths = []
+        expected = {}
+        for i in range(25):
+            p = uniform_dir / f"0_{i}_0.wav"
+            samples = 24000 + i * 37
+            sf.write(p, np.zeros(samples, dtype=np.float32), sr, format="WAV", subtype="FLOAT")
+            uniform_paths.append(str(p))
+            expected[str(p)] = samples // hop
+
+        open_calls = []
+        real_open = os.open
+
+        def counting_open(path, *args, **kwargs):
+            open_calls.append(str(path))
+            return real_open(path, *args, **kwargs)
+
+        with patch("os.open", side_effect=counting_open):
+            scanned = scan_audio_metadata(
+                uniform_paths, hop, sr, desc="Test", total=len(uniform_paths), enabled=False
+            )
+        # Only the 5 evenly spaced sample files should be opened; all 25 match exact frames.
+        self.assertEqual(len(open_calls), 5)
+        for p, frames in expected.items():
+            self.assertEqual(scanned[p][0], frames)
+
+        # 2) Mixed PCM_16 + FLOAT folder detects non-uniform layout and opens every file.
+        mixed_dir = self.base / "mixed_wav"
+        mixed_dir.mkdir()
+        mixed_paths = []
+        mixed_expected = {}
+        for i in range(20):
+            p = mixed_dir / f"0_{i}_0.wav"
+            samples = 24000 + i * 50
+            subtype = "FLOAT" if i % 2 == 0 else "PCM_16"
+            sf.write(p, np.zeros(samples, dtype=np.float32), sr, format="WAV", subtype=subtype)
+            mixed_paths.append(str(p))
+            mixed_expected[str(p)] = samples // hop
+
+        scanned_mixed = scan_audio_metadata(
+            mixed_paths, hop, sr, desc="Test", total=len(mixed_paths), enabled=False
+        )
+        for p, frames in mixed_expected.items():
+            self.assertEqual(scanned_mixed[p][0], frames)
+
+    def test_parallel_inode_ordered_cache_build_and_validate(self):
+        # > 256 unique WAV files exercises inode ordering + ThreadPoolExecutor in both build and validate.
+        wav_dir = self.root / "sliced_audios"
+        wav_dir.mkdir()
+        hop, sr = 400, 40000
+        audio = np.zeros(40000, dtype=np.float32)
+        lines = []
+        for i in range(300):
+            p = wav_dir / f"0_{i}_0.wav"
+            sf.write(p, audio, sr, format="WAV", subtype="PCM_16")
+            lines.append(f"{p}|feat_{i}.npy|f0_{i}.npy|f0v_{i}.npy|0")
+        self.manifest.write_text("\n".join(lines) + "\n")
+        cache = TrainingCache(self.cfg.data, validate=True)
+        self.assertEqual(len(cache), 300)
+        self.assertTrue((cache.column("frames") == 100).all())
+        # Second open hits threaded _matches() validation.
+        cache2 = TrainingCache(self.cfg.data, validate=True)
+        self.assertEqual(len(cache2), 300)
