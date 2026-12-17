@@ -15,6 +15,8 @@ from rvc.algorithm.commons import _safe_l2_norm, fused_add_tanh_sigmoid_multiply
 from rvc.algorithm.discriminators import DiscriminatorP, DiscriminatorR, MultiPeriodDiscriminator
 from rvc.algorithm.generators.refinegan import RefineGANGenerator
 from rvc.algorithm.modules import WaveNet
+from rvc.algorithm.normalization import LayerNorm
+from rvc.algorithm import normalization as normalization_mod
 from rvc.train.data_utils import TextAudioCollateMultiNSFsid
 from rvc.train.mel_processing import MultiScaleMelSpectrogramLoss
 from rvc.train.performance import compile_models
@@ -638,6 +640,76 @@ class TPUTrainingTests(unittest.TestCase):
 
         actual = Trainer._effective_conv_weight_2d(fake_conv)
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+    def test_layer_norm_tpu_fallback_matches_native_and_preserves_bf16(self):
+        torch.manual_seed(0)
+        ln_ref = LayerNorm(16)
+        ln_tpu = LayerNorm(16)
+        with torch.no_grad():
+            ln_ref.gamma.uniform_(0.5, 1.5)
+            ln_ref.beta.uniform_(-0.5, 0.5)
+            ln_tpu.gamma.copy_(ln_ref.gamma)
+            ln_tpu.beta.copy_(ln_ref.beta)
+
+        # FP32 forward + backward parity.
+        x1 = torch.randn(2, 16, 12, dtype=torch.float32, requires_grad=True)
+        x2 = x1.detach().clone().requires_grad_(True)
+        grad_out = torch.randn_like(x1)
+
+        out_ref = ln_ref(x1)
+        with patch.object(normalization_mod, "is_tpu_device", return_value=True), patch.object(
+            torch.nn.functional,
+            "layer_norm",
+            side_effect=AssertionError("TPU LayerNorm should not call F.layer_norm"),
+        ):
+            out_tpu = ln_tpu(x2)
+
+        self.assertEqual(out_tpu.dtype, torch.float32)
+        torch.testing.assert_close(out_tpu, out_ref, atol=1e-6, rtol=1e-6)
+        (out_ref * grad_out).sum().backward()
+        (out_tpu * grad_out).sum().backward()
+        torch.testing.assert_close(x2.grad, x1.grad, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(ln_tpu.gamma.grad, ln_ref.gamma.grad, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(ln_tpu.beta.grad, ln_ref.beta.grad, atol=1e-5, rtol=1e-5)
+
+        # Mixed BF16 activations with FP32 parameters under autocast stay in BF16
+        # while avoiding native F.layer_norm lowering.
+        ln_ref.zero_grad()
+        ln_tpu.zero_grad()
+        x1_bf = torch.randn(2, 16, 12, dtype=torch.bfloat16, requires_grad=True)
+        x2_bf = x1_bf.detach().clone().requires_grad_(True)
+        grad_bf = torch.randn_like(x1_bf)
+
+        with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+            out_ref_bf = F.layer_norm(
+                x1_bf.transpose(1, -1).float(),
+                (16,),
+                ln_ref.gamma.float(),
+                ln_ref.beta.float(),
+                ln_ref.eps,
+            ).to(torch.bfloat16).transpose(1, -1)
+            with patch.object(normalization_mod, "is_tpu_device", return_value=True), patch.object(
+                torch.nn.functional,
+                "layer_norm",
+                side_effect=AssertionError("TPU LayerNorm should not call F.layer_norm"),
+            ):
+                out_tpu_bf = ln_tpu(x2_bf)
+
+        self.assertEqual(out_tpu_bf.dtype, torch.bfloat16)
+        torch.testing.assert_close(out_tpu_bf, out_ref_bf, atol=1e-2, rtol=1e-2)
+        (out_ref_bf * grad_bf).sum().backward()
+        (out_tpu_bf * grad_bf).sum().backward()
+        self.assertEqual(x2_bf.grad.dtype, torch.bfloat16)
+        self.assertEqual(ln_tpu.gamma.grad.dtype, torch.float32)
+        self.assertEqual(ln_tpu.beta.grad.dtype, torch.float32)
+        torch.testing.assert_close(x2_bf.grad, x1_bf.grad, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(ln_tpu.gamma.grad, ln_ref.gamma.grad, atol=1e-3, rtol=1e-3)
+        torch.testing.assert_close(ln_tpu.beta.grad, ln_ref.beta.grad, atol=1e-3, rtol=1e-3)
+
+        # TorchScript export remains functional.
+        scripted = torch.jit.script(ln_ref)
+        x_eval = torch.randn(2, 16, 12)
+        torch.testing.assert_close(scripted(x_eval), ln_ref(x_eval), atol=1e-6, rtol=1e-6)
 
 
 if __name__ == "__main__":
