@@ -1,8 +1,10 @@
 import copy
+import io
 import json
 import pickle
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,6 +13,7 @@ import soundfile as sf
 import torch
 
 from rvc.train.data_utils import DistributedBucketSampler, TextAudioLoaderMultiNSFsid
+from rvc.train.dataset_progress import DatasetProgress
 from rvc.train.process import index_features
 from rvc.train.tpu_optimizer import masked_adamw_step
 from rvc.train.train import BUCKET_BOUNDARIES, Trainer, parse_arguments
@@ -78,6 +81,37 @@ class LargeTrainingTests(unittest.TestCase):
         self.assertEqual(TrainingCache(data).column("frames")[0], 300)
         self.manifest.write_text(self.manifest.read_text().splitlines()[1])
         self.assertEqual(len(TrainingCache(data)), 1)
+
+    def test_dataset_progress_reaches_line_readers_before_completion(self):
+        output = io.StringIO()
+        with redirect_stderr(output), DatasetProgress(range(4), "Scanning") as bar:
+            self.assertIn("0/4", output.getvalue())
+            self.assertTrue(output.getvalue().endswith("\n"))
+            bar.mininterval = 0
+            for i in bar:
+                if i == 1:
+                    self.assertIn("1/4", output.getvalue().splitlines()[-1])
+                    self.assertTrue(output.getvalue().endswith("\n"))
+        self.assertIn("100%", output.getvalue())
+        self.assertNotIn("\r", output.getvalue())
+
+    def test_scan_build_and_validate_progress_only_on_leader(self):
+        self.make_data()
+        data = self.cfg.data
+        with redirect_stderr(io.StringIO()) as output:
+            TextAudioLoaderMultiNSFsid(data)
+            TrainingCache(data)
+            TrainingCache(data)
+            pack_experiment(self.root)
+            TrainingCache(data)
+        for label in ("Scanning audio headers", "Building dataset cache",
+                      "Validating dataset cache", "Packing training shards",
+                      "Validating training shards"):
+            self.assertRegex(output.getvalue(), rf"{label}.*100%.*4/4")
+        with redirect_stderr(io.StringIO()) as quiet:
+            TextAudioLoaderMultiNSFsid(data, show_progress=False)
+            TrainingCache(data, prepare=False)
+        self.assertEqual(quiet.getvalue(), "")
 
     def check_shards(self, fmt):
         self.make_data(fmt)

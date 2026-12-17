@@ -17,6 +17,11 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
+if __package__:
+    from .dataset_progress import DatasetProgress
+else:
+    from dataset_progress import DatasetProgress
+
 SHARD_BYTES = 512 * 1024**2
 # Offsets into filelist.txt, audio metadata, and optional packed record location.
 ROW = np.dtype([
@@ -66,7 +71,9 @@ def _matches(table, path, packed):
     mtimes = table["mtime"]
     sizes = table["size"]
     n = 4 if packed else 1
-    for i, (_, _, paths, _) in enumerate(_rows(path)):
+    label = "Validating training shards" if packed else "Validating dataset cache"
+    rows = DatasetProgress(_rows(path), label, total=len(table))
+    for i, (_, _, paths, _) in enumerate(rows):
         if i >= len(table):
             return False
         for j in range(n):
@@ -92,8 +99,9 @@ def _build(path, target, hop, rate, pack=False):
     table = np.zeros(count, dtype=ROW)
     shard = None
     shard_id = -1
-    with ExitStack() as stack:
-        for i, (start, end, paths, speaker) in enumerate(_rows(path)):
+    label = "Packing training shards" if pack else "Building dataset cache"
+    with DatasetProgress(_rows(path), label, total=count) as rows, ExitStack() as stack:
+        for i, (start, end, paths, speaker) in enumerate(rows):
             row = table[i]
             row["start"], row["end"], row["speaker"] = start, end, speaker
             row["path_len"] = len(paths[1])

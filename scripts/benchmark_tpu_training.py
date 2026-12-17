@@ -12,6 +12,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from rvc.train.dataset_progress import DatasetProgress
 from shared.tpu_allocator import preload_tcmalloc
 
 
@@ -27,7 +28,7 @@ def training_args(experiment, batch_size, steps):
     count = 0
     first = None
     with manifest.open(encoding="utf-8") as f:
-        for line in f:
+        for line in DatasetProgress(f, "Reading training file list"):
             audio, feature, pitch, voiced, _ = line.strip().split("|")
             if Path(audio).name.startswith("mute"):
                 continue

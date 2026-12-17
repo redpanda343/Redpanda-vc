@@ -2,6 +2,7 @@ import numpy as np
 import torch
 import torch.utils.data
 
+from rvc.train.dataset_progress import DatasetProgress
 from rvc.train.mel_processing import spectrogram_torch
 from rvc.train.training_cache import TrainingCache, audio_frames
 from rvc.train.utils import load_filepaths_and_text, load_wav_to_torch
@@ -15,7 +16,7 @@ class TextAudioLoaderMultiNSFsid(torch.utils.data.Dataset):
         hparams: Hyperparameters.
     """
 
-    def __init__(self, hparams, compute_spec=True, cache=None):
+    def __init__(self, hparams, compute_spec=True, cache=None, show_progress=True):
         self.max_wav_value = hparams.max_wav_value
         self.sample_rate = hparams.sample_rate
         self.filter_length = hparams.filter_length
@@ -29,7 +30,7 @@ class TextAudioLoaderMultiNSFsid(torch.utils.data.Dataset):
         self.max_text_len = getattr(hparams, "max_text_len", 5000)
         if cache is None:
             self.audiopaths_and_text = load_filepaths_and_text(hparams.training_files)
-            self._filter()
+            self._filter(show_progress)
             self.speaker_ids = {int(row[4]) for row in self.audiopaths_and_text}
         else:
             self.audiopaths_and_text = cache
@@ -44,13 +45,14 @@ class TextAudioLoaderMultiNSFsid(torch.utils.data.Dataset):
             state.pop("speaker_ids", None)
         return state
 
-    def _filter(self):
+    def _filter(self, show_progress):
         """
         Filters audio paths and text pairs based on text length.
         """
         audiopaths_and_text_new = []
         lengths = []
-        for audiopath, text, pitch, pitchf, dv in self.audiopaths_and_text:
+        rows = DatasetProgress(self.audiopaths_and_text, "Scanning audio headers", enabled=show_progress)
+        for audiopath, text, pitch, pitchf, dv in rows:
             if self.min_text_len <= len(text) and len(text) <= self.max_text_len:
                 audiopaths_and_text_new.append([audiopath, text, pitch, pitchf, dv])
                 length = audio_frames(audiopath, self.hop_length, self.sample_rate)

@@ -1489,7 +1489,9 @@ class Trainer:
                 dist.barrier()
             if self.rank != 0:
                 cache = TrainingCache(data, prepare=False)
-        self.dataset = TextAudioLoaderMultiNSFsid(data, compute_spec=not self.defer_spec, cache=cache)
+        self.dataset = TextAudioLoaderMultiNSFsid(
+            data, compute_spec=not self.defer_spec, cache=cache, show_progress=self.rank == 0
+        )
         self.collate = TextAudioCollateMultiNSFsid(
             defer_spec=self.defer_spec,
             filter_length=data.filter_length,
