@@ -7,6 +7,7 @@ import queue
 import sys
 import tempfile
 import traceback
+from contextlib import nullcontext
 
 now_dir = os.getcwd()
 if now_dir not in sys.path:
@@ -119,7 +120,8 @@ class FeatureInput:
         return np.asarray(f0).copy()
 
     def compute_f0_batch(
-        self, audios, max_batch_size=CUDA_CHUNK_SIZE, max_batch_frames=CUDA_MAX_RMVPE_FRAMES
+        self, audios, max_batch_size=CUDA_CHUNK_SIZE, max_batch_frames=CUDA_MAX_RMVPE_FRAMES,
+        *, head_pool=None, compact=False,
     ):
         if not audios:
             return []
@@ -131,6 +133,7 @@ class FeatureInput:
                     filter_radius=0.03,
                     max_batch_size=max_batch_size,
                     max_batch_frames=max_batch_frames,
+                    head_pool=head_pool, compact=compact,
                 )
             ]
         return [self.compute_f0(audio) for audio in audios]
@@ -290,6 +293,13 @@ def _process_device_chunks(
         max_rmvpe_frames = CPU_MAX_RMVPE_FRAMES
         max_emb_samples = CPU_MAX_EMB_SAMPLES
 
+    pitch_mode = "standard"
+    if is_tpu and f0_method == "rmvpe" and need_f0_any:
+        pitch_mode = os.environ.get("RVC_TPU_PITCH_MODE", "standard").strip().lower()
+        if pitch_mode not in ("standard", "overlap", "compact"):
+            raise ValueError(f"Unknown RVC_TPU_PITCH_MODE: {pitch_mode!r}")
+        print(f"TPU pitch mode: {pitch_mode}", flush=True)
+
     loader_workers = max(2, min(6, io_threads))
     writer_workers = max(2, min(4, io_threads))
 
@@ -298,7 +308,14 @@ def _process_device_chunks(
         audios = list(loader_pool.map(load_audio_16k, paths))
         return chunk, audios
 
+    head_context = nullcontext()
+    if pitch_mode != "standard":
+        head_context = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, initializer=torch.init_num_threads, thread_name_prefix="rmvpe-head"
+        )
+
     with (
+        head_context as head_pool,
         concurrent.futures.ThreadPoolExecutor(max_workers=loader_workers) as loader_pool,
         concurrent.futures.ThreadPoolExecutor(max_workers=1) as prefetch_pool,
         concurrent.futures.ThreadPoolExecutor(max_workers=writer_workers) as writer_pool,
@@ -331,6 +348,7 @@ def _process_device_chunks(
                     f0_audios,
                     max_batch_size=max_batch,
                     max_batch_frames=max_rmvpe_frames,
+                    head_pool=head_pool, compact=pitch_mode == "compact",
                 )
                 for idx, f0_arr in zip(f0_indices, f0_batch):
                     f0_results[idx] = f0_arr

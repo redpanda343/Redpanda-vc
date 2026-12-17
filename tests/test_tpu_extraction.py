@@ -1,5 +1,9 @@
 import os
 import unittest
+import threading
+import tempfile
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -187,6 +191,58 @@ class TPUExtractionTests(unittest.TestCase):
                     rtol=1e-4,
                     err_msg=f"Parity mismatch for {version} clip {idx}",
                 )
+
+    def test_benchmark_rejects_output_changes(self):
+        from scripts.benchmark_tpu_extraction import matches_reference
+
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = [Path(tmp) / f"{i}.npy" for i in range(3)]
+            ref = (np.array([1, 15]), np.array([0., 120.]), np.ones((1, 768)))
+            for path, x in zip(paths, ref):
+                np.save(path, x)
+            self.assertTrue(matches_reference(ref, paths))
+            for idx, delta in ((0, [0, 1]), (1, [0.001, 0]), (1, [0, 0.02]), (2, 0.1)):
+                changed = list(ref)
+                changed[idx] = ref[idx] + delta
+                self.assertFalse(matches_reference(changed, paths))
+
+    @unittest.skipUnless(os.path.isfile(RMVPE_PT), "RMVPE weights not present")
+    def test_tpu_pitch_pipeline_preserves_mixed_lengths_and_order(self):
+        predictor = RMVPE0Predictor(RMVPE_PT, device="cpu")
+        # Exactly 320 frames, one frame longer, and a partial tail batch.
+        clips = _make_sine_clips([51199, 16000, 51200, 16000]) + [np.zeros(8000, np.float32)]
+        run = predictor.infer_from_audio_batch_tpu
+        reference = run(clips, batch_size=2)
+        main = threading.get_ident()
+        shapes, heads = [], []
+        unet = predictor.model.unet.register_forward_pre_hook(
+            lambda mod, args: shapes.append((threading.get_ident(), args[0].shape[2]))
+        )
+        head = predictor.model.fc.register_forward_pre_hook(
+            lambda mod, args: heads.append((threading.get_ident(), args[0].device.type, torch.is_grad_enabled()))
+        )
+        try:
+            with ThreadPoolExecutor(1, initializer=torch.init_num_threads) as pool:
+                for compact, sizes in [(False, [512, 512, 512]), (True, [320, 512, 320])]:
+                    shapes.clear()
+                    heads.clear()
+                    results = run(clips, batch_size=2, head_pool=pool, compact=compact)
+                    self.assertEqual(shapes, [(main, size) for size in sizes])
+                    self.assertTrue(heads)
+                    for thread, device, grad_enabled in heads:
+                        self.assertNotEqual(thread, main)
+                        self.assertEqual(device, "cpu")
+                        self.assertFalse(grad_enabled)
+                    self.assertEqual(len(results), len(reference))
+                    for a, b in zip(results, reference):
+                        np.testing.assert_array_equal(a > 0, b > 0)
+                        np.testing.assert_allclose(a, b, rtol=0, atol=0.01)
+                with patch.object(predictor.model.fc, "forward", side_effect=RuntimeError("head error")):
+                    with self.assertRaisesRegex(RuntimeError, "head error"):
+                        run(clips[-1:], batch_size=1, head_pool=pool, compact=True)
+        finally:
+            unet.remove()
+            head.remove()
 
     @unittest.skipUnless(os.path.isfile(RMVPE_PT), "RMVPE weights not present")
     def test_rmvpe_tpu_batch_matches_single_clip(self):

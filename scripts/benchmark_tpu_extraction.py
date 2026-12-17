@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import random
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -71,8 +72,43 @@ def launch(args):
         cmd = [sys.executable, "-B", "-u", str(Path(__file__).resolve()), *sys.argv[1:]]
         # Worker mode is internal. The worker must never run against a training directory.
         env["RVC_BENCHMARK_SCRATCH"] = temp
-        subprocess.run(cmd, cwd=temp, env=env, check=True)
+        if args.compare:
+            results = {}
+            for mode in ("standard", "overlap", "compact"):
+                print(f"\n===== {mode} =====", flush=True)
+                env["RVC_TPU_PITCH_MODE"] = mode
+                subprocess.run(cmd, cwd=temp, env=env, check=True)
+                report = json.loads((scratch / "result.json").read_text())
+                if report["matches"]:
+                    results[mode] = report["rate"]
+                if mode != "standard":
+                    shutil.rmtree(scratch / "candidate")
+            baseline = results["standard"]
+            print("\nWarm throughput for modes that passed output comparison:")
+            for name, rate in results.items():
+                print(f"{name}: {rate:.2f} clips/s ({rate/baseline:.2f}x standard)")
+            winner = max(results, key=results.get)
+            if results[winner] < 1.05 * baseline:
+                winner = "standard"
+            print(f"Suggested RVC_TPU_PITCH_MODE={winner} (5% minimum speedup). No settings changed.")
+        else:
+            subprocess.run(cmd, cwd=temp, env=env, check=True)
     print("Removed temporary outputs and benchmark caches.", flush=True)
+
+
+def matches_reference(arrays, paths):
+    """Compare actual saved output, including quantized pitch and voiced decisions."""
+    import numpy as np
+
+    a, b, c = arrays
+    ra, rb, rc = (np.load(path, allow_pickle=False) for path in paths)
+    return (
+        (a.dtype, b.dtype, c.dtype) == (ra.dtype, rb.dtype, rc.dtype)
+        and np.array_equal(a, ra)
+        and np.array_equal(b > 0, rb > 0)
+        and np.allclose(b, rb, rtol=0, atol=0.01)
+        and np.array_equal(c, rc)
+    )
 
 
 def benchmark(args):
@@ -104,10 +140,20 @@ def benchmark(args):
     src = exp / "sliced_audios"
     names = sorted(n for n in os.listdir(src) if n.endswith(suffix))
     sample = random.Random(42).sample(names, args.count)
+    comparing = args.compare and os.environ["RVC_TPU_PITCH_MODE"] != "standard"
+    out_dir = Path("candidate" if comparing else "reference")
+    manifest = Path("sample.json")
+    if comparing:
+        if sample != json.loads(manifest.read_text()):
+            raise RuntimeError("Slice list changed between runs.")
+    elif args.compare:
+        manifest.write_text(json.dumps(sample))
     for d in ("f0", "f0_voiced", "extracted"):
-        Path(d).mkdir()
-    files = [(str(src / n), f"f0/{i}.npy", f"f0_voiced/{i}.npy", f"extracted/{i}.npy")
-             for i, n in enumerate(sample)]
+        (out_dir / d).mkdir(parents=True)
+    files = [
+        (str(src / n), *(str(out_dir / d / f"{i}.npy") for d in ("f0", "f0_voiced", "extracted")))
+        for i, n in enumerate(sample)
+    ]
     print(f"Sample: {len(files):,}/{len(names):,} slices | {version} | {suffix}")
 
     # Time the actual calls, including CPU work and transfers back to NumPy.
@@ -124,6 +170,12 @@ def benchmark(args):
                 if any(next(m.parameters()).device.type != "tpu" for m in modules):
                     raise RuntimeError(f"{name} placement failed.")
                 print(name, "on TPU | first call may compile")
+                if args.compare and name == "RMVPE":
+                    # Compile the short shape before timing later chunks, even
+                    # when the size-sorted first chunk only contains long clips.
+                    short = [np.zeros(48000, dtype=np.float32)]
+                    fn(obj, short, *pos, **kw)
+                    tpu.sync()
             begin = time.perf_counter()
             result = fn(obj, audios, *pos, **kw)
             now = time.perf_counter()
@@ -153,7 +205,7 @@ def benchmark(args):
     end = time.perf_counter()
     cpu = time.process_time()
     dim = ex.get_embedding_metadata("contentvec", version)["feature_dim"]
-    size = 0
+    size = mismatches = 0
     for name, *paths in files:
         a, b, c = [np.load(p, allow_pickle=False) for p in paths]
         if (a.shape != b.shape or b.ndim != 1 or not b.size or not np.isfinite(b).all()
@@ -161,9 +213,19 @@ def benchmark(args):
                 or a.min() < 1 or a.max() > 255 or c.ndim != 2 or not c.size
                 or c.shape[1] != dim or not np.isfinite(c).all()):
             raise ValueError(f"Invalid output for {name}")
+        if comparing:
+            refs = [Path("reference") / Path(p).relative_to(out_dir) for p in paths]
+            if not matches_reference((a, b, c), refs):
+                if mismatches == 0:
+                    print(f"First output mismatch: {name}")
+                mismatches += 1
         size += sum(os.path.getsize(p) for p in paths)
 
-    print(f"PASS: {args.count:,} valid sets | {end-start:.2f}s including load and first calls")
+    if comparing:
+        print(f"Reference comparison: {mismatches:,}/{args.count:,} mismatches")
+        if mismatches:
+            print("EXCLUDED: outputs differ from standard extraction.")
+    print(f"Validated {args.count:,} output sets | {end-start:.2f}s including load and first calls")
     for name, calls in stats.items():
         print(f"{name}: first {calls[0][0]:.2f}s | remaining {sum(r[0] for r in calls[1:]):.2f}s")
     _, first, count, cpu_first = stats["ContentVec"][0]
@@ -171,6 +233,10 @@ def benchmark(args):
         rate = (args.count - count) / (end - first)
         print(f"After first chunk: {rate:.2f} clips/s | {(cpu-cpu_first)/(end-first):.1f} avg CPU cores")
         print(f"Projected full extraction: {len(names)/rate/3600:.2f} hours")
+    if args.compare:
+        if count >= args.count:
+            raise ValueError("Comparison needs more than one chunk.")
+        Path("result.json").write_text(json.dumps({"matches": mismatches == 0, "rate": rate}))
     disk = os.statvfs(exp)
     print(f"Projected file data: {size*len(names)/args.count/2**30:.2f} GiB in {3*len(names):,} files")
     print(f"Free before cleanup: {disk.f_bavail*disk.f_frsize/2**30:.1f} GiB | {disk.f_favail:,} inodes")
@@ -184,11 +250,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True)
     parser.add_argument("--count", type=int, default=1000)
+    parser.add_argument("--compare", action="store_true",
+                        help="Time standard/overlap/compact on the same slices and check outputs.")
     parser.add_argument("--install-tcmalloc", action="store_true",
                         help="Install gperftools on a Colab VM if missing and require TCMalloc.")
     options = parser.parse_args()
     if options.count < 1 or not options.model or options.model in (".", "..") or Path(options.model).name != options.model:
         parser.error("Provide a model folder name and a positive count.")
+    if options.compare and options.count < 64:
+        parser.error("--compare requires at least 64 clips.")
     scratch_path = os.environ.pop("RVC_BENCHMARK_SCRATCH", None)
     if scratch_path is None:
         launch(options)

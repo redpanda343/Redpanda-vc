@@ -35,6 +35,18 @@ The optional `--install-tcmalloc` flag installs gperftools and its allocator on 
 
 The benchmark samples existing slices without replacing training files. It validates the saved arrays and removes its temporary outputs and compilation cache on exit. Stage timings include host work and transfers. The time projection excludes the first chunk, and the space projection excludes filesystem overhead.
 
+### Comparing pitch extraction modes
+
+Add `--compare` to the benchmark command to run three passes on the same sampled clips. The worker uses the requested thread ceiling for all three. Each pass writes its own temporary files. The comparison rejects any change to the voiced mask, coarse pitch bins, feature values, shapes or data types, and any continuous pitch difference above 0.01 Hz. It suggests a different mode only for at least 5% higher throughput after the first chunk. Verify the result on your own TPU before using a new mode for a full run.
+
+Set `RVC_TPU_PITCH_MODE` before launching the WebUI or CLI to choose a mode.
+
+- `standard` (default) runs RMVPE and its CPU pitch head sequentially.
+- `overlap` runs one CPU pitch head batch while the main thread processes the next TPU batch.
+- `compact` adds a 320-frame TPU shape to overlap mode for batches that fit. Longer or mixed batches keep the original padding. This may require an extra compilation.
+
+The benchmark leaves the WebUI settings unchanged. Unset the variable to restore standard mode.
+
 ## Credits
 
 - [Applio](https://github.com/IAHispano/Applio)

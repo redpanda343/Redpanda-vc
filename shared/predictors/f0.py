@@ -22,8 +22,16 @@ class RVCRMVPE:
         )
 
     def get_f0_batch(
-        self, audios, filter_radius=0.03, max_batch_size=32, max_batch_frames=12288
+        self, audios, filter_radius=0.03, max_batch_size=32, max_batch_frames=12288,
+        *, head_pool=None, compact=False,
     ):
+        if head_pool is not None or compact:
+            if not self.model.is_tpu:
+                raise ValueError("Pitch pipelining requires a TPU predictor.")
+            return self.model.infer_from_audio_batch_tpu(
+                audios, thred=filter_radius, batch_size=max_batch_size,
+                head_pool=head_pool, compact=compact,
+            )
         return self.model.infer_from_audio_batch(
             audios,
             thred=filter_radius,

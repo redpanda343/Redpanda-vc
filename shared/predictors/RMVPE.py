@@ -597,8 +597,27 @@ class RMVPE0Predictor:
             results.append(f0)
         return results
 
+    def _finish_pitch_batch(self, x_fc, chunk, clip_chunks):
+        """Run the CPU pitch head for disjoint (clip, part) pairs."""
+        with torch.no_grad(), autocast_context(x_fc.device.type, enabled=False):
+            # The reverse GRU must stop at each clip's own 32-frame
+            # boundary. Never feed it bucket padding or dummy rows.
+            groups = {}
+            for row, (_, _, length, _) in enumerate(chunk):
+                groups.setdefault(length, []).append(row)
+            for length, rows in groups.items():
+                if len(rows) == len(chunk):
+                    inputs = x_fc[:len(chunk), :length, :]
+                else:
+                    inputs = x_fc[rows, :length, :]
+                outputs = self.model.fc(inputs.contiguous())
+                for result_row, row in enumerate(rows):
+                    orig_idx, chunk_idx, _, _ = chunk[row]
+                    clip_chunks[orig_idx][chunk_idx] = outputs[result_row : result_row + 1]
+
     def infer_from_audio_batch_tpu(
-        self, audios, thred=0.03, batch_size=8, bucket_step=512, chunk_size=32000
+        self, audios, thred=0.03, batch_size=8, bucket_step=512, chunk_size=32000,
+        *, head_pool=None, compact=False,
     ):
         """
         Fixed-shape batched FP32 pitch extraction for TPU with exact 32-frame
@@ -644,9 +663,15 @@ class RMVPE0Predictor:
                         (orig_idx, chunk_idx, c_frames, mel_chunk)
                     )
 
-        for bucket_frames, items in buckets.items():
+        pending = None
+        for padded_size, items in buckets.items():
             for start in range(0, len(items), batch_size):
                 chunk = items[start : start + batch_size]
+                # Do not reorder/split a mixed batch or shorten the 32-frame
+                # boundary used by the GRU. Add at most one extra TPU shape.
+                bucket_frames = padded_size
+                if compact and padded_size == 512 and all(row[2] <= 320 for row in chunk):
+                    bucket_frames = 320
                 valid_count = len(chunk)
                 padded_mels = []
                 mask = torch.zeros(
@@ -678,23 +703,17 @@ class RMVPE0Predictor:
                     x = x.transpose(1, 2).flatten(-2)
                     x_fc = x.float().to(fc_device)
 
-                with torch.no_grad(), autocast_context(
-                    fc_device.type, enabled=False
-                ):
-                    # The reverse GRU must stop at each clip's own 32-frame
-                    # boundary. Never feed it bucket padding or dummy rows.
-                    groups = {}
-                    for row, (_, _, length, _) in enumerate(chunk):
-                        groups.setdefault(length, []).append(row)
-                    for length, rows in groups.items():
-                        if len(rows) == valid_count:
-                            inputs = x_fc[:valid_count, :length, :]
-                        else:
-                            inputs = x_fc[rows, :length, :]
-                        outputs = self.model.fc(inputs.contiguous())
-                        for result_row, row in enumerate(rows):
-                            orig_idx, chunk_idx, _, _ = chunk[row]
-                            clip_chunks[orig_idx][chunk_idx] = outputs[result_row : result_row + 1]
+                # Only the CPU result goes to the worker. Keep the TPU runtime
+                # on the caller thread and bound the queue to one previous batch.
+                if pending is not None:
+                    pending.result()
+                if head_pool is None:
+                    self._finish_pitch_batch(x_fc, chunk, clip_chunks)
+                else:
+                    pending = head_pool.submit(self._finish_pitch_batch, x_fc, chunk, clip_chunks)
+
+        if pending is not None:
+            pending.result()
 
         for orig_idx in range(len(audios)):
             hidden = (
