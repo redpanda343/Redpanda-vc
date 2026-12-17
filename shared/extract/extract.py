@@ -295,7 +295,7 @@ def _process_device_chunks(
 
     pitch_mode = "standard"
     if is_tpu and f0_method == "rmvpe" and need_f0_any:
-        pitch_mode = os.environ.get("RVC_TPU_PITCH_MODE", "standard").strip().lower()
+        pitch_mode = os.environ.get("RVC_TPU_PITCH_MODE", "compact").strip().lower()
         if pitch_mode not in ("standard", "overlap", "compact"):
             raise ValueError(f"Unknown RVC_TPU_PITCH_MODE: {pitch_mode!r}")
         print(f"TPU pitch mode: {pitch_mode}", flush=True)

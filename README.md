@@ -37,15 +37,15 @@ The benchmark samples existing slices without replacing training files. It valid
 
 ### Comparing pitch extraction modes
 
-Add `--compare` to the benchmark command to run three passes on the same sampled clips. The worker uses the requested thread ceiling for all three. Each pass writes its own temporary files. The comparison rejects any change to the voiced mask, coarse pitch bins, feature values, shapes or data types, and any continuous pitch difference above 0.01 Hz. It suggests a different mode only for at least 5% higher throughput after the first chunk. Verify the result on your own TPU before using a new mode for a full run.
+Add `--compare` to the benchmark command to run three passes on the same sampled clips. The worker uses the requested thread ceiling for all three. Each pass writes its own temporary files. The comparison rejects any change to the voiced mask, coarse pitch bins, feature values, shapes or data types, and any continuous pitch difference above 0.01 Hz. The comparison uses standard mode as its reference and suggests an alternative only if throughput after the first chunk improves by at least 5%. Verify the result on your own TPU before using a new mode for a full run.
 
-Set `RVC_TPU_PITCH_MODE` before launching the WebUI or CLI to choose a mode.
+TPU RMVPE extraction uses compact mode by default. Set `RVC_TPU_PITCH_MODE` before launching the WebUI or CLI to override it.
 
-- `standard` (default) runs RMVPE and its CPU pitch head sequentially.
+- `standard` runs RMVPE and its CPU pitch head sequentially.
 - `overlap` runs one CPU pitch head batch while the main thread processes the next TPU batch.
 - `compact` adds a 320-frame TPU shape to overlap mode for batches that fit. Longer or mixed batches keep the original padding. This may require an extra compilation.
 
-The benchmark leaves the WebUI settings unchanged. Unset the variable to restore standard mode.
+The benchmark leaves the WebUI settings unchanged. Set `RVC_TPU_PITCH_MODE=standard` to use the sequential fallback, or unset it to restore compact mode.
 
 ## Credits
 

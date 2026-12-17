@@ -94,6 +94,38 @@ class TPUExtractionTests(unittest.TestCase):
                 )
                 select.assert_called_once_with(expected)
 
+    def test_compact_default_is_specific_to_tpu_rmvpe(self):
+        cases = [
+            ("tpu", None, True, True),
+            ("tpu:0", "standard", False, False),
+            ("tpu", "overlap", False, True),
+            ("cpu", None, False, False),
+            ("cpu", "compact", False, False),
+        ]
+        for device, override, compact, pooled in cases:
+            with (
+                self.subTest(device=device, override=override),
+                patch.dict(os.environ),
+                patch.object(extract_mod, "require_tpu"),
+                patch.object(extract_mod, "tpu_device"),
+                patch.object(extract_mod, "FeatureInput") as helper,
+                patch.object(extract_mod, "load_audio_16k"),
+                patch.object(extract_mod, "_save_chunk_outputs", return_value=1),
+            ):
+                os.environ.pop("RVC_TPU_PITCH_MODE", None)
+                if override:
+                    os.environ["RVC_TPU_PITCH_MODE"] = override
+                compute = helper.return_value.compute_f0_batch
+                compute.return_value = [np.zeros(1)]
+                chunks = iter([[("a.wav", "a.npy", "b.npy", "c.npy", True, False)]])
+                extract_mod._process_device_chunks(
+                    lambda: next(chunks, None), device, "rmvpe", None, "v2",
+                    True, False, 2, Mock(), lambda: False,
+                )
+                compute.assert_called_once()
+                self.assertEqual(compute.call_args.kwargs["compact"], compact)
+                self.assertEqual(compute.call_args.kwargs["head_pool"] is not None, pooled)
+
     def test_tpu_thread_limit_and_restore_on_failure(self):
         for requested, limit, expected in [(24, None, 8), (4, None, 4), (24, "2", 2)]:
             with (
