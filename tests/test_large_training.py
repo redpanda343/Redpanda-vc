@@ -15,10 +15,11 @@ import torch
 from rvc.train.data_utils import DistributedBucketSampler, TextAudioLoaderMultiNSFsid
 from rvc.train.dataset_progress import DatasetProgress
 from rvc.train.process import index_features
+from rvc.train.process.extract_model import extract_model
 from rvc.train.tpu_optimizer import masked_adamw_step
 from rvc.train.train import BUCKET_BOUNDARIES, Trainer, parse_arguments
 from rvc.train.training_cache import TrainingCache, pack_experiment
-from rvc.train.utils import HParams
+from rvc.train.utils import HParams, load_checkpoint
 from shared.extract.preparing_files import generate_filelist
 from shared.preprocess.preprocess import speaker_ids
 from shared.tools.training_backup import sync_experiment
@@ -69,6 +70,75 @@ class LargeTrainingTests(unittest.TestCase):
         for line in first.splitlines():
             audio, *_, sid = line.split("|")
             self.assertEqual(int(sid), int(Path(audio).name.startswith("44_")))
+
+    def test_existing_sparse_manifest_in_benchmark_and_training(self):
+        self.make_data()
+        metadata = self.root / "model_info.json"
+        metadata.write_text('{"speakers_id": 1256}')
+        rows = self.manifest.read_text().splitlines()
+        self.manifest.write_text("\n".join(
+            f"{line.rsplit('|', 1)[0]}|{sid}"
+            for line, sid in zip(rows, [0, 1259, 1, 1259])
+        ))
+        originals = {path: path.read_bytes() for path in (metadata, self.manifest)}
+        self.cfg.model.hidden_channels = self.cfg.model.inter_channels = 8
+        self.cfg.model.filter_channels = self.cfg.model.upsample_initial_channel = 32
+        for benchmark, cached in ((True, False), (True, True), (False, True)):
+            with self.subTest(benchmark=benchmark, cached=cached), patch(
+                "rvc.algorithm.discriminators.MultiPeriodDiscriminator",
+                return_value=torch.nn.Linear(1, 1),
+            ):
+                trainer = self.trainer()
+                trainer.args.benchmark = benchmark
+                trainer.args.training_cache = cached
+                trainer.build_data()
+                trainer.build_models(None)
+                self.assertEqual(trainer.dataset.speaker_ids, {0, 1, 1259})
+                self.assertEqual(trainer.config.model.spk_embed_dim, 1260)
+                embedding = trainer.generator().emb_g
+                self.assertEqual(embedding.num_embeddings, 1260)
+                self.assertEqual(embedding(torch.tensor([1259])).shape, (1, 256))
+        for path, original in originals.items():
+            self.assertEqual(path.read_bytes(), original)
+
+        # Inference metadata and config must agree with the actual checkpoint.
+        (self.base / "assets").mkdir()
+        (self.base / "assets" / "config.json").write_text("{}")
+        output = self.root / "inference.pth"
+        with patch("rvc.train.process.extract_model.now_dir", str(self.base)):
+            extract_model(ckpt={"emb_g.weight": embedding.weight}, model_path=output,
+                          **trainer.export_arguments(1))
+        exported = torch.load(output, weights_only=True)
+        self.assertEqual(exported["speakers_id"], 1260)
+        self.assertEqual(exported["config"][-3], 1260)
+
+    def test_resume_appends_rows_preserving_weights_ema_and_optimizer(self):
+        old = torch.nn.Module()
+        old.emb_g = torch.nn.Embedding(1256, 4)
+        opt = torch.optim.AdamW(old.parameters(), amsgrad=True)
+        old.emb_g(torch.tensor([0, 1255])).sum().backward()
+        opt.step()
+        saved = old.emb_g.weight.detach()
+        path = self.root / "G_1.pth"
+        torch.save({
+            "model": old.state_dict(), "optimizer": opt.state_dict(), "iteration": 1,
+            "ema": {"weights": {"emb_g.weight": saved + 1}, "updates": 1},
+        }, path)
+        new = torch.nn.Module()
+        new.emb_g = torch.nn.Embedding(1260, 4)
+        fresh = new.emb_g.weight[1256:].detach().clone()
+        resumed = torch.optim.AdamW(new.parameters(), amsgrad=True)
+        *_, extra = load_checkpoint(path, new, resumed)
+        torch.testing.assert_close(new.emb_g.weight, torch.cat((saved, fresh)))
+        torch.testing.assert_close(extra["ema"]["weights"]["emb_g.weight"], torch.cat((saved + 1, fresh)))
+        state = resumed.state[new.emb_g.weight]
+        self.assertEqual(state["step"].item(), 1)
+        for key in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
+            torch.testing.assert_close(state[key][:1256], opt.state[old.emb_g.weight][key])
+            self.assertEqual(state[key][1256:].count_nonzero().item(), 0)
+        new.emb_g(torch.tensor([1259])).sum().backward()
+        resumed.step()
+        self.assertEqual(state["step"].item(), 2)
 
     def test_cache_reuses_headers_and_invalidates_changed_audio(self):
         self.make_data()

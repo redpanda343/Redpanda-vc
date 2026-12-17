@@ -46,7 +46,9 @@ def extract_model(
 
         dataset_length = None
         embedder_model = None
-        speakers_id = 1
+        # Legacy metadata counts distinct speakers, which can be smaller than
+        # the embedding table when the file list contains noncontiguous IDs.
+        speakers_id = ckpt["emb_g.weight"].shape[0]
         feature_metadata = {}
         model_info_version = None
         if os.path.exists(os.path.join(model_dir, "model_info.json")):
@@ -56,7 +58,6 @@ def extract_model(
                 data = json.load(f)
                 dataset_length = data.get("total_dataset_duration", None)
                 embedder_model = data.get("embedder_model", None)
-                speakers_id = data.get("speakers_id", 1)
                 model_info_version = data.get("version")
                 feature_metadata = {
                     key: data[key]
@@ -127,7 +128,7 @@ def extract_model(
             hps.model.upsample_rates,
             hps.model.upsample_initial_channel,
             hps.model.upsample_kernel_sizes,
-            hps.model.spk_embed_dim,
+            speakers_id,
             hps.model.gin_channels,
             hps.data.sample_rate,
         ]

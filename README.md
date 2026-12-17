@@ -53,7 +53,9 @@ To compare the current single-chip loaders on an extracted experiment, run `env/
 
 Keep the experiment on local storage. After extraction, check the eligible clip and steps-per-epoch counts printed at startup. At batch size four on one chip, 100,000 eligible clips take about 25,000 steps per epoch. Duration limits, accumulation and bucket padding affect this count. The sampler excludes clips with 100 or fewer frames and the loader caps clips at 900 frames. Use slicing for long recordings.
 
-TPU training automatically shares a memory-mapped index in `logs/MODEL/.training-cache` across local ranks and workers. Rank zero checks source sizes and modification times at startup. The first launch builds the index. Keep the ordered file list and speaker mapping fixed when resuming. New extractions assign dense speaker IDs, with the mapping stored in `model_info.json`. For an older sparse dataset without checkpoints, rerun extraction to regenerate its file list.
+TPU training automatically shares a memory-mapped index in `logs/MODEL/.training-cache` across local ranks and workers. Rank zero checks source sizes and modification times at startup. The first launch builds the index.
+
+Benchmarks and training accept existing file lists with gaps in speaker IDs. The generator allocates at least one more row than the highest ID. No re-extraction or metadata edits are needed. On resume, existing rows keep their IDs and weights. Any added rows start with fresh weights and zero optimizer moments. Keep the file list order and speaker identities fixed when resuming.
 
 If many small reads limit throughput, pack the finished experiment once from the repository root. Replace `MODEL` and the example sample rate below. Packing needs approximately one extra copy of the listed audio and label files.
 

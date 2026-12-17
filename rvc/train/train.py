@@ -1351,12 +1351,16 @@ class Trainer:
             device = f"TPU x{self.world_size}" if self.world_size > 1 else "TPU"
         else:
             device = self.device.type.upper()
-        speakers = self.config.model.spk_embed_dim
+        speaker_rows = self.config.model.spk_embed_dim
+        speakers = len(self.dataset.speaker_ids) if self.dataset is not None else speaker_rows
+        speaker_summary = f"{speakers} speaker{'' if speakers == 1 else 's'}"
+        if speakers != speaker_rows:
+            speaker_summary += f" ({speaker_rows} embedding rows)"
         steps_per_epoch = math.ceil(len(self.sampler) / self.grad_accum_steps)
         parts = [
             args.model_name,
             f"{args.vocoder} {data.sample_rate} Hz {args.version}",
-            f"{speakers} speaker{'' if speakers == 1 else 's'}",
+            speaker_summary,
             f"{device} {precision}",
             f"batch {args.batch_size} per device, {steps_per_epoch} steps per epoch",
         ]
@@ -1541,25 +1545,27 @@ class Trainer:
         from rvc.algorithm.synthesizers import Synthesizer
 
         config, args = self.config, self.args
-        spk_dim = config.model.spk_embed_dim
-        try:
-            spk_dim = read_model_info(args)["speakers_id"]
-        except Exception as e:
-            print(f"Could not load model info file: {e}. Using defaults.")
         if last_g:
-            try:
-                ckpt = torch.load(last_g, map_location="cpu", weights_only=True)
-                spk_dim = ckpt["model"]["emb_g.weight"].shape[0]
-                del ckpt
-            except Exception as e:
-                print(f"Failed to load checkpoint: {e}. Using default number of speakers.")
-        if self.dataset is not None:
-            ids = self.dataset.speaker_ids
-            if ids and (min(ids) < 0 or max(ids) >= spk_dim):
-                raise ValueError(
-                    f"Training speaker IDs {min(ids)}–{max(ids)} exceed {spk_dim} embedding rows. "
-                    "Regenerate the file list with feature extraction, keeping checkpoint speaker IDs fixed."
+            ckpt = torch.load(last_g, map_location="cpu", weights_only=True)
+            spk_dim = ckpt["model"]["emb_g.weight"].shape[0]
+            del ckpt
+        else:
+            spk_dim = int(read_model_info(args).get("speakers_id", config.model.spk_embed_dim))
+
+        # Older file lists can retain holes after filtering. Preserve the ID
+        # used by each clip, including when benchmarking a subset of speakers.
+        ids = self.dataset.speaker_ids if self.dataset is not None else set()
+        if ids and min(ids) < 0:
+            raise ValueError(f"Speaker IDs must be nonnegative, found {min(ids)}.")
+        required = max(ids, default=-1) + 1
+        if required > spk_dim:
+            if self.rank == 0:
+                print(
+                    f"Speaker ID {required - 1} requires {required} embedding rows. "
+                    f"Expanding from {spk_dim} without renumbering speakers.",
+                    flush=True,
                 )
+            spk_dim = required
         # Initialize the full reference embedding before the v2 encoder and D
         # so single-speaker experiments consume the same seeded random draws.
         if args.vocoder == "HiFi-GAN" and not last_g:
