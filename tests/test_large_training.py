@@ -18,7 +18,7 @@ from rvc.train.process import index_features
 from rvc.train.process.extract_model import extract_model
 from rvc.train.tpu_optimizer import masked_adamw_step
 from rvc.train.train import BUCKET_BOUNDARIES, Trainer, parse_arguments
-from rvc.train.training_cache import TrainingCache, pack_experiment
+from rvc.train.training_cache import TrainingCache, audio_frames, pack_experiment
 from rvc.train.utils import HParams, load_checkpoint
 from shared.extract.preparing_files import generate_filelist
 from shared.preprocess.preprocess import speaker_ids
@@ -359,3 +359,82 @@ class LargeTrainingTests(unittest.TestCase):
         for source in self.root.rglob("*"):
             if source.is_file() and ".training-cache" not in source.parts:
                 self.assertEqual(source.read_bytes(), (restored / source.relative_to(self.root)).read_bytes())
+
+    def test_fast_audio_header_parser_matches_soundfile(self):
+        samples = 40000 + 239  # non-multiple of hop=400
+        hop, sr = 400, 40000
+        audio = np.linspace(-0.5, 0.5, samples, dtype=np.float32)
+
+        fast_cases = [
+            ("pcm16.wav", "WAV", "PCM_16"),
+            ("float.wav", "WAV", "FLOAT"),
+            ("lossless.flac", "FLAC", "PCM_24"),
+        ]
+        for filename, fmt, subtype in fast_cases:
+            path = self.base / filename
+            sf.write(path, audio, sr, format=fmt, subtype=subtype)
+            expected = sf.info(path).frames // hop
+            with patch("soundfile.info", side_effect=AssertionError("should use fast header parser")):
+                self.assertEqual(audio_frames(path, hop, sr), expected)
+
+        # Wrong sample rate raises ValueError on the fast path too.
+        wrong_sr = self.base / "wrong_sr.wav"
+        sf.write(wrong_sr, audio, 24000, format="WAV", subtype="PCM_16")
+        with self.assertRaisesRegex(ValueError, "Expected mono audio"):
+            audio_frames(wrong_sr, hop, sr)
+
+        # Stereo audio raises ValueError.
+        stereo = self.base / "stereo.wav"
+        sf.write(stereo, np.column_stack((audio, audio)), sr, format="WAV", subtype="PCM_16")
+        with self.assertRaisesRegex(ValueError, "Expected mono audio"):
+            audio_frames(stereo, hop, sr)
+
+        # PCM_24 WAV falls back cleanly to soundfile size-based calculation.
+        pcm24 = self.base / "pcm24.wav"
+        sf.write(pcm24, audio, sr, format="WAV", subtype="PCM_24")
+        self.assertEqual(audio_frames(pcm24, hop, sr), pcm24.stat().st_size // (3 * hop))
+
+    def test_cache_fast_validate_skips_source_stats_and_checks_shards(self):
+        self.make_data("wav")
+        data = self.cfg.data
+        TrainingCache(data)
+
+        with patch("rvc.train.training_cache._matches", side_effect=AssertionError("should skip per-file stat")):
+            fast = TrainingCache(data, validate=False)
+            self.assertEqual(len(fast), 4)
+
+        # Packed shards still verify shard file sizes even when validate=False.
+        with patch("rvc.train.training_cache.SHARD_BYTES", 100):
+            pack_experiment(self.root)
+        with patch("rvc.train.training_cache._matches", side_effect=AssertionError("should skip per-file stat")):
+            packed_fast = TrainingCache(data, validate=False)
+            self.assertTrue(packed_fast.packed)
+            self.assertEqual(len(packed_fast), 4)
+
+        shard0 = self.root / ".training-shards" / "0.bin"
+        shard0.write_bytes(shard0.read_bytes()[:-1])
+        with self.assertRaisesRegex(RuntimeError, "Packed inputs changed"):
+            TrainingCache(data, validate=False)
+
+        args = parse_arguments([
+            "--model-name", "test", "--sample-rate", "40000", "--gpus", "cpu",
+            "--total-steps", "10", "--save-every-steps", "1",
+            "--no-training-cache-validate",
+        ])
+        self.assertFalse(args.training_cache_validate)
+
+    def test_vectorized_buckets_match_bisect_boundaries(self):
+        lo, hi = BUCKET_BOUNDARIES[0], BUCKET_BOUNDARIES[-1]
+        mid = BUCKET_BOUNDARIES[1]
+
+        class BoundaryDataset:
+            lengths = np.array([lo - 1, lo, lo + 1, mid, mid + 1, hi - 1, hi, hi + 1], dtype=np.int64)
+
+            def __len__(self):
+                return len(self.lengths)
+
+        ds = BoundaryDataset()
+        sampler = DistributedBucketSampler(ds, batch_size=1, boundaries=list(BUCKET_BOUNDARIES), num_replicas=1, rank=0)
+        # lo - 1 and lo are <= lo (excluded), hi + 1 is > hi (excluded).
+        included = sorted(idx for bucket in sampler.buckets for idx in bucket)
+        self.assertEqual(included, [2, 3, 4, 5, 6])

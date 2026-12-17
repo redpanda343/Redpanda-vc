@@ -51,11 +51,15 @@ class TextAudioLoaderMultiNSFsid(torch.utils.data.Dataset):
         """
         audiopaths_and_text_new = []
         lengths = []
+        seen_frames = {}
         rows = DatasetProgress(self.audiopaths_and_text, "Scanning audio headers", enabled=show_progress)
         for audiopath, text, pitch, pitchf, dv in rows:
             if self.min_text_len <= len(text) and len(text) <= self.max_text_len:
                 audiopaths_and_text_new.append([audiopath, text, pitch, pitchf, dv])
-                length = audio_frames(audiopath, self.hop_length, self.sample_rate)
+                length = seen_frames.get(audiopath)
+                if length is None:
+                    length = audio_frames(audiopath, self.hop_length, self.sample_rate)
+                    seen_frames[audiopath] = length
                 lengths.append(min(length, self.max_sample_frames))
         self.audiopaths_and_text = audiopaths_and_text_new
         self.lengths = lengths
@@ -312,6 +316,11 @@ class DistributedBucketSampler(torch.utils.data.distributed.DistributedSampler):
     ):
         super().__init__(dataset, num_replicas=num_replicas, rank=rank, shuffle=shuffle)
         self.lengths = dataset.lengths
+        self._lengths_list = (
+            self.lengths.tolist()
+            if isinstance(self.lengths, np.ndarray)
+            else list(self.lengths)
+        )
         self.batch_size = batch_size
         self.boundaries = boundaries
         self.max_frames = max_frames
@@ -329,22 +338,29 @@ class DistributedBucketSampler(torch.utils.data.distributed.DistributedSampler):
         """
         Creates buckets of data samples based on length.
         """
-        buckets = [[] for _ in range(len(self.boundaries) - 1)]
-        for i in range(len(self.lengths)):
-            length = self.lengths[i]
-            idx_bucket = self._bisect(length)
-            if idx_bucket != -1:
-                buckets[idx_bucket].append(i)
+        num_buckets = len(self.boundaries) - 1
+        if len(self.lengths) and num_buckets > 0:
+            lengths_arr = np.asarray(self.lengths)
+            boundaries_arr = np.asarray(self.boundaries)
+            bucket_ids = np.searchsorted(boundaries_arr, lengths_arr, side="left") - 1
+            buckets = [
+                np.flatnonzero(bucket_ids == b).tolist()
+                for b in range(num_buckets)
+            ]
+        else:
+            buckets = [[] for _ in range(num_buckets)]
 
         for i in range(len(buckets) - 1, -1, -1):  #
             if len(buckets[i]) == 0:
                 buckets.pop(i)
                 self.boundaries.pop(i + 1)
 
+        lengths_list = self._lengths_list
+
         def bucket_batch_size(bucket):
             if not self.max_frames:
                 return self.batch_size
-            longest = max(self.lengths[idx] for idx in bucket)
+            longest = max(lengths_list[idx] for idx in bucket)
             return max(1, min(self.batch_size, self.max_frames // longest))
 
         def bucket_batches(bucket):
@@ -457,13 +473,14 @@ class DistributedBucketSampler(torch.utils.data.distributed.DistributedSampler):
 
             batch_size = self.bucket_batch_sizes[i]
             total_batch_size = self.num_replicas * batch_size
+            lengths_list = self._lengths_list
             for j in range(len(ids_bucket) // total_batch_size):
                 global_ids = ids_bucket[
                     j * total_batch_size : (j + 1) * total_batch_size
                 ]
                 # Pair adjacent clip lengths across ranks so no GPU pads far longer
                 # than its peers on the same step, while preserving full[::R] == rank.
-                global_ids.sort(key=lambda idx: self.lengths[bucket[idx]], reverse=True)
+                global_ids.sort(key=lambda idx: lengths_list[bucket[idx]], reverse=True)
                 rank_ids = global_ids[self.rank :: self.num_replicas]
                 batches.append([bucket[idx] for idx in rank_ids])
 

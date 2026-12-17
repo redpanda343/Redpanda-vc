@@ -271,6 +271,12 @@ def parse_arguments(argv=None):
     parser.add_argument("--training-cache", action=argparse.BooleanOptionalAction, default=None,
                         help="Share length and path metadata across workers (default on TPU).")
     parser.add_argument(
+        "--training-cache-validate",
+        action=argparse.BooleanOptionalAction,
+        default=os.getenv("RVC_TRAINING_CACHE_VALIDATE", "1") != "0",
+        help="Stat source files on startup to invalidate an existing training cache. Disable for static large datasets.",
+    )
+    parser.add_argument(
         "--tpu-device-checks", action=argparse.BooleanOptionalAction,
         default=os.getenv("RVC_TPU_DEVICE_CHECKS") == "1",
         help="Experimental TPU AdamW with on-device nonfinite checks. Compare throughput before enabling.",
@@ -676,8 +682,20 @@ def check_dataset_sample_rate(args, config):
         sys.exit(1)
 
 
+_CLEANUP_SKIP_DIRS = frozenset({
+    "extracted",
+    "f0",
+    "f0_voiced",
+    "sliced_audios_16k",
+    ".training-cache",
+    ".training-shards",
+    ".dataset-archives",
+})
+
+
 def remove_previous_attempt(experiment_dir):
-    for root, dirs, files in os.walk(experiment_dir, topdown=False):
+    for root, dirs, files in os.walk(experiment_dir, topdown=True):
+        dirs[:] = [d for d in dirs if d not in _CLEANUP_SKIP_DIRS]
         for name in files:
             file_name, file_extension = os.path.splitext(name)
             if (
@@ -686,14 +704,14 @@ def remove_previous_attempt(experiment_dir):
                 or (file_name.startswith("added") and file_extension == ".index")
             ):
                 os.remove(os.path.join(root, name))
-        for name in dirs:
-            if name == "eval":
-                folder_path = os.path.join(root, name)
-                for item in os.listdir(folder_path):
-                    item_path = os.path.join(folder_path, item)
-                    if os.path.isfile(item_path):
-                        os.remove(item_path)
-                os.rmdir(folder_path)
+        if "eval" in dirs:
+            folder_path = os.path.join(root, "eval")
+            for item in os.listdir(folder_path):
+                item_path = os.path.join(folder_path, item)
+                if os.path.isfile(item_path):
+                    os.remove(item_path)
+            os.rmdir(folder_path)
+            dirs.remove("eval")
 
 
 def cpu_allreduce_hook(group, bucket):
@@ -1487,7 +1505,8 @@ class Trainer:
 
             # One process validates/builds the index before the other ranks map it.
             if self.rank == 0:
-                cache = TrainingCache(data)
+                validate_cache = getattr(self.args, "training_cache_validate", True)
+                cache = TrainingCache(data, validate=validate_cache)
                 print("Using packed training shards." if cache.packed else "Using mapped training metadata.")
             if self.world_size > 1:
                 dist.barrier()
