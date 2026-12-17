@@ -681,11 +681,20 @@ class RMVPE0Predictor:
                 with torch.no_grad(), autocast_context(
                     fc_device.type, enabled=False
                 ):
-                    for idx in range(valid_count):
-                        orig_idx, chunk_idx, c_f, _ = chunk[idx]
-                        clip_chunks[orig_idx][chunk_idx] = self.model.fc(
-                            x_fc[idx : idx + 1, :c_f, :]
-                        )
+                    # The reverse GRU must stop at each clip's own 32-frame
+                    # boundary. Never feed it bucket padding or dummy rows.
+                    groups = {}
+                    for row, (_, _, length, _) in enumerate(chunk):
+                        groups.setdefault(length, []).append(row)
+                    for length, rows in groups.items():
+                        if len(rows) == valid_count:
+                            inputs = x_fc[:valid_count, :length, :]
+                        else:
+                            inputs = x_fc[rows, :length, :]
+                        outputs = self.model.fc(inputs.contiguous())
+                        for result_row, row in enumerate(rows):
+                            orig_idx, chunk_idx, _, _ = chunk[row]
+                            clip_chunks[orig_idx][chunk_idx] = outputs[result_row : result_row + 1]
 
         for orig_idx in range(len(audios)):
             hidden = (

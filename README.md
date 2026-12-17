@@ -21,6 +21,20 @@ New HiFi-GAN generators start with a trainable NSF source gain of `-0.8` to keep
 - Optional multi-GPU and Linux CUDA tuning settings are under **Training → Advanced Settings** (gradient accumulation, DDP gradient precision, `torch.compile`, CUDA Graphs, frame padding, cuDNN autotuning, TF32, DDP bucket autotuning, and NCCL diagnostics).
 - Run `python rvc/train/train.py --help` for all CLI flags, or pass `--benchmark` to measure throughput without writing checkpoints.
 
+## TPU extraction
+
+After preprocessing, use `tpu` or `tpu:0` in the WebUI. RMVPE groups CPU BiGRU inputs by their original padded length. The CPU compute thread count for TPU extraction defaults to the smaller of the requested CPU count and 8. Set `RVC_TPU_EXTRACT_THREADS` to change that ceiling. The audio loader and output writers use separate pools.
+
+To benchmark a preprocessed model on a Colab TPU VM, replace `MODEL_NAME` with its folder name under `logs/` and run this from the repository root.
+
+```bash
+env/bin/python -u scripts/benchmark_tpu_extraction.py --model MODEL_NAME --count 1000 --install-tcmalloc
+```
+
+The optional `--install-tcmalloc` flag installs gperftools and its allocator on Debian or Ubuntu if the library is missing, and checks that the worker loaded it. It requires root for package installation. The WebUI and CLI automatically preload an installed TCMalloc library for TPU children on Linux unless another allocator is preloaded or `RVC_TPU_TCMALLOC=0` is set.
+
+The benchmark samples existing slices without replacing training files. It validates the saved arrays and removes its temporary outputs and compilation cache on exit. Stage timings include host work and transfers. The time projection excludes the first chunk, and the space projection excludes filesystem overhead.
+
 ## Credits
 
 - [Applio](https://github.com/IAHispano/Applio)

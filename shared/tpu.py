@@ -218,6 +218,9 @@ def subprocess_env(use_tpu=False, base_env=None, cache_dir=None):
     env = dict(os.environ if base_env is None else base_env)
     if not use_tpu:
         return env
+    from shared.tpu_allocator import preload_tcmalloc
+
+    preload_tcmalloc(env)
     env.pop("RVC_TPU_DISABLE_AUTOLOAD", None)
     env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "1"
     mode = env.get("RVC_TPU_MODE", "defer_and_fuse").strip().lower()

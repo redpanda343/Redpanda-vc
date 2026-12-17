@@ -1,6 +1,7 @@
 import os
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
@@ -75,6 +76,38 @@ class TPUExtractionTests(unittest.TestCase):
             self.assertEqual(extract_mod.resolve_extraction_devices("0"), ["cuda:0"])
             with self.assertRaises(RuntimeError):
                 extract_mod.resolve_extraction_devices("tpu")
+
+    def test_tpu_selection_handles_strings_and_device_objects(self):
+        cases = [("tpu", None), ("tpu:0", 0), ("tpu:2", 2),
+                 (SimpleNamespace(type="tpu", index=1), 1)]
+        for device, expected in cases:
+            with self.subTest(device=device), patch.object(extract_mod, "require_tpu"), patch.object(
+                extract_mod, "tpu_device"
+            ) as select:
+                extract_mod._process_device_chunks(
+                    lambda: None, device, None, None, "v2", False, False, 2,
+                    lambda n: None, lambda: False,
+                )
+                select.assert_called_once_with(expected)
+
+    def test_tpu_thread_limit_and_restore_on_failure(self):
+        for requested, limit, expected in [(24, None, 8), (4, None, 4), (24, "2", 2)]:
+            with (
+                self.subTest(requested=requested, limit=limit),
+                patch.dict(os.environ, {}, clear=False),
+                patch.object(extract_mod, "_process_device_chunks", side_effect=ValueError("stop")),
+                patch.object(torch, "get_num_threads", return_value=16),
+                patch.object(torch, "set_num_threads") as set_threads,
+            ):
+                os.environ.pop("RVC_TPU_EXTRACT_THREADS", None)
+                if limit is not None:
+                    os.environ["RVC_TPU_EXTRACT_THREADS"] = limit
+                with self.assertRaisesRegex(ValueError, "stop"):
+                    extract_mod._run_device_pool(
+                        [("a.wav",)], ["tpu"], "rmvpe", "contentvec", "v2",
+                        requested, Mock(), True, True,
+                    )
+                self.assertEqual([c.args[0] for c in set_threads.call_args_list], [expected, 16])
 
     def test_tpu_extraction_method_guards(self):
         dummy_files = [("a.wav", "a.f0.npy", "a.f0v.npy", "a.emb.npy")]
@@ -177,6 +210,25 @@ class TPUExtractionTests(unittest.TestCase):
                 rtol=1e-4,
                 err_msg=f"RMVPE F0 parity mismatch for clip {idx}",
             )
+
+    @unittest.skipUnless(os.path.isfile(RMVPE_PT), "RMVPE weights not present")
+    def test_rmvpe_groups_equal_boundaries_and_preserves_pitch(self):
+        # Repeated lengths, a nonadjacent match, and one dummy row in the TPU batch.
+        clips = _make_sine_clips([16000, 24000, 16320, 32000, 24160])
+        predictor = RMVPE0Predictor(RMVPE_PT, device="cpu")
+        expected = predictor.infer_from_audio_batch_tpu(clips, batch_size=1, bucket_step=256)
+        shapes = []
+        handle = predictor.model.fc.register_forward_pre_hook(
+            lambda module, args: shapes.append(tuple(args[0].shape[:2]))
+        )
+        try:
+            actual = predictor.infer_from_audio_batch_tpu(clips, batch_size=6, bucket_step=256)
+        finally:
+            handle.remove()
+        self.assertCountEqual(shapes, [(2, 128), (2, 160), (1, 224)])
+        for a, b in zip(actual, expected):
+            np.testing.assert_array_equal(a > 0, b > 0)
+            np.testing.assert_allclose(a, b, atol=0.01, rtol=0)
 
     @unittest.skipUnless(os.path.isfile(RMVPE_PT), "RMVPE weights not present")
     def test_rmvpe_tpu_batch_matches_chunked_mel2hidden(self):

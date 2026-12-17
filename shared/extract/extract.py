@@ -252,10 +252,11 @@ def _process_device_chunks(
     is_cuda = not is_tpu and torch.device(device).type == "cuda"
     if is_tpu:
         require_tpu()
-        dev_index = None
-        if isinstance(device, str) and ":" in device:
-            dev_index = int(device.split(":", 1)[1])
-        elif hasattr(device, "index"):
+        # Avoid reading str.index as a device number for the bare "tpu" alias.
+        if isinstance(device, str):
+            _, _, suffix = device.partition(":")
+            dev_index = int(suffix) if suffix else None
+        else:
             dev_index = device.index
         device = tpu_device(dev_index)
     elif is_cuda:
@@ -589,18 +590,30 @@ def _run_device_pool(
 
     if len(active_devices) == 1:
         chunk_iter = iter(chunks)
-        _process_device_chunks(
-            next_chunk=lambda: next(chunk_iter, None),
-            device=active_devices[0],
-            f0_method=f0_method,
-            embedder_model=embedder_model,
-            version=version,
-            need_f0_any=need_f0_any,
-            need_emb_any=need_emb_any,
-            io_threads=threads_per_device,
-            progress_cb=progress.update,
-            stop_check=lambda: False,
-        )
+        previous_threads = torch.get_num_threads() if is_tpu_pool else None
+        if is_tpu_pool:
+            # The CPU GRU runs many small recurrent operations. Avoid oversubscribing
+            # them while leaving the file loader and writer pools unchanged.
+            limit = int(os.environ.get("RVC_TPU_EXTRACT_THREADS", "8"))
+            compute_threads = max(1, min(int(threads), limit))
+            print(f"TPU extraction: {compute_threads} CPU compute threads", flush=True)
+            torch.set_num_threads(compute_threads)
+        try:
+            _process_device_chunks(
+                next_chunk=lambda: next(chunk_iter, None),
+                device=active_devices[0],
+                f0_method=f0_method,
+                embedder_model=embedder_model,
+                version=version,
+                need_f0_any=need_f0_any,
+                need_emb_any=need_emb_any,
+                io_threads=threads_per_device,
+                progress_cb=progress.update,
+                stop_check=lambda: False,
+            )
+        finally:
+            if previous_threads is not None:
+                torch.set_num_threads(previous_threads)
         return
 
     worker_specs = [
