@@ -1,11 +1,13 @@
 import json
 import os
 import sys
-from multiprocessing import cpu_count
 
 import faiss
 import numpy as np
-from sklearn.cluster import MiniBatchKMeans
+if __package__:
+    from .index_features import index_vectors
+else:
+    from index_features import index_vectors
 
 # Parse command line arguments
 exp_dir = os.path.normpath(sys.argv[1])
@@ -43,7 +45,6 @@ if os.path.exists(index_filepath_added):
         raise RuntimeError(f"Index file {index_filepath_added} is empty.")
     print(f"Index file '{index_filepath_added}' is already valid.")
 else:
-    npys = []
     print(f"Generating index for '{model_name}', this may take a while...")
     dataset_format = "wav"
     expected_feature_dim = None
@@ -79,46 +80,7 @@ else:
             if name.lower().endswith(".npy") and not name.lower().endswith(".flac.npy")
         ]
 
-    for feature_path in feature_paths:
-        phone = np.load(feature_path)
-        if phone.ndim != 2:
-            raise RuntimeError(
-                f"Feature file {feature_path} has shape {phone.shape}; expected two dimensions."
-            )
-        if expected_feature_dim is None:
-            expected_feature_dim = int(phone.shape[1])
-        if phone.shape[1] != expected_feature_dim:
-            raise RuntimeError(
-                f"Feature file {feature_path} has {phone.shape[1]} channels; "
-                f"expected {expected_feature_dim}."
-            )
-        npys.append(phone)
-
-    if not npys:
-        print(
-            f"Feature files in {feature_dir} could not be loaded correctly. Did you run preprocessing and feature extraction steps?"
-        )
-        sys.exit(1)
-
-    big_npy = np.concatenate(npys, axis=0).astype(np.float32, copy=False)
-
-    big_npy_idx = np.arange(big_npy.shape[0])
-    np.random.shuffle(big_npy_idx)
-    big_npy = big_npy[big_npy_idx]
-
-    if big_npy.shape[0] > 2e5 or index_algorithm == "KMeans":
-        big_npy = (
-            MiniBatchKMeans(
-                n_clusters=min(10000, big_npy.shape[0]),
-                verbose=True,
-                batch_size=256 * cpu_count(),
-                compute_labels=False,
-                init="random",
-            )
-            .fit(big_npy)
-            .cluster_centers_
-        )
-
+    big_npy = index_vectors(feature_paths, expected_feature_dim, index_algorithm)
     feature_dim = int(big_npy.shape[1])
     n_ivf = max(
         1, min(int(16 * np.sqrt(big_npy.shape[0])), big_npy.shape[0] // 39)
@@ -134,5 +96,6 @@ else:
     for i in range(0, big_npy.shape[0], batch_size_add):
         index_added.add(big_npy[i : i + batch_size_add])
 
-    faiss.write_index(index_added, index_filepath_added)
+    faiss.write_index(index_added, index_filepath_added + ".tmp")
+    os.replace(index_filepath_added + ".tmp", index_filepath_added)
     print(f"Saved index file '{index_filepath_added}'")

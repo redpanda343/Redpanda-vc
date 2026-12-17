@@ -245,6 +245,7 @@ def save_dataset_duration(file_path, dataset_duration, dataset_format="wav", spe
         }[normalized_format],
     }
     data.update(new_data)
+    data.pop("source_speakers", None)
     if speakers:
         data["speakers"] = speakers
     else:

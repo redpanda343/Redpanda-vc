@@ -1,9 +1,11 @@
 import concurrent.futures
+import json
 import logging
 import multiprocessing
 import os
 import sys
 import time
+from pathlib import Path
 
 import torch
 from tqdm import tqdm
@@ -51,11 +53,9 @@ def strtobool(val):
 def speaker_ids(speakers):
     names = sorted((name for name in speakers if name), key=lambda name: (name.casefold(), name))
     if all(name.isdecimal() for name in names):
-        mapping = {name: int(name) for name in names}
-        start = 0
-    else:
-        start = 1 if "" in speakers else 0
-        mapping = {name: start + index for index, name in enumerate(names)}
+        names.sort(key=int)
+    start = 1 if "" in speakers else 0
+    mapping = {name: start + index for index, name in enumerate(names)}
     if "" in speakers:
         mapping[""] = 0
     return mapping
@@ -208,6 +208,12 @@ def preprocess_training_set(
         for idx, (file_path, speaker) in enumerate(sources)
     ]
     named_speakers = {name: sid for name, sid in speakers.items() if name}
+    metadata = Path(exp_dir) / "model_info.json"
+    if metadata.is_file() and any(Path(exp_dir).glob("G_*.pth")):
+        previous = json.loads(metadata.read_text(encoding="utf-8"))
+        old_names = previous.get("source_speakers", previous.get("speakers"))
+        if old_names is not None and old_names != named_speakers:
+            raise ValueError("Speaker mapping differs from the checkpoints. Use a new experiment.")
     if named_speakers:
         print(
             "Speaker IDs: "

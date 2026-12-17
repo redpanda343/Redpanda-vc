@@ -1,10 +1,9 @@
-import os
 import numpy as np
-import soundfile as sf
 import torch
 import torch.utils.data
 
 from rvc.train.mel_processing import spectrogram_torch
+from rvc.train.training_cache import TrainingCache, audio_frames
 from rvc.train.utils import load_filepaths_and_text, load_wav_to_torch
 
 
@@ -16,8 +15,7 @@ class TextAudioLoaderMultiNSFsid(torch.utils.data.Dataset):
         hparams: Hyperparameters.
     """
 
-    def __init__(self, hparams, compute_spec=True):
-        self.audiopaths_and_text = load_filepaths_and_text(hparams.training_files)
+    def __init__(self, hparams, compute_spec=True, cache=None):
         self.max_wav_value = hparams.max_wav_value
         self.sample_rate = hparams.sample_rate
         self.filter_length = hparams.filter_length
@@ -29,7 +27,22 @@ class TextAudioLoaderMultiNSFsid(torch.utils.data.Dataset):
         self.max_sample_frames = 900
         self.min_text_len = getattr(hparams, "min_text_len", 1)
         self.max_text_len = getattr(hparams, "max_text_len", 5000)
-        self._filter()
+        if cache is None:
+            self.audiopaths_and_text = load_filepaths_and_text(hparams.training_files)
+            self._filter()
+            self.speaker_ids = {int(row[4]) for row in self.audiopaths_and_text}
+        else:
+            self.audiopaths_and_text = cache
+            self.lengths = np.minimum(cache.column("frames"), self.max_sample_frames)
+            self.speaker_ids = set(np.unique(cache.column("speaker")).tolist())
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        if isinstance(self.audiopaths_and_text, TrainingCache):
+            # The sampler runs in the parent, workers need only the mapped rows.
+            state.pop("lengths", None)
+            state.pop("speaker_ids", None)
+        return state
 
     def _filter(self):
         """
@@ -40,11 +53,7 @@ class TextAudioLoaderMultiNSFsid(torch.utils.data.Dataset):
         for audiopath, text, pitch, pitchf, dv in self.audiopaths_and_text:
             if self.min_text_len <= len(text) and len(text) <= self.max_text_len:
                 audiopaths_and_text_new.append([audiopath, text, pitch, pitchf, dv])
-                audio_info = sf.info(audiopath)
-                if audio_info.format == "FLAC" or audio_info.subtype in {"FLOAT", "PCM_16"}:
-                    length = audio_info.frames // self.hop_length
-                else:
-                    length = os.path.getsize(audiopath) // (3 * self.hop_length)
+                length = audio_frames(audiopath, self.hop_length, self.sample_rate)
                 lengths.append(min(length, self.max_sample_frames))
         self.audiopaths_and_text = audiopaths_and_text_new
         self.lengths = lengths
@@ -117,7 +126,7 @@ class TextAudioLoaderMultiNSFsid(torch.utils.data.Dataset):
             pitchf (str): Path to pitchf label file.
         """
         phone = np.load(phone)
-        phone = np.repeat(phone, 2, axis=0)
+        phone = np.repeat(phone[: self.max_sample_frames // 2], 2, axis=0)
         pitch = np.load(pitch)
         pitchf = np.load(pitchf)
         n_num = min(phone.shape[0], pitch.shape[0], pitchf.shape[0], self.max_sample_frames)
@@ -186,7 +195,7 @@ class TextAudioCollateMultiNSFsid:
 
     def __init__(
         self, return_ids=False, defer_spec=False, filter_length=0, hop_length=0,
-        pad_to_frames=0, max_frames=None,
+        pad_to_frames=0, max_frames=None, pack_metadata=False,
     ):
         self.return_ids = return_ids
         self.defer_spec = defer_spec
@@ -194,6 +203,7 @@ class TextAudioCollateMultiNSFsid:
         self.hop_length = hop_length
         self.pad_to_frames = pad_to_frames
         self.max_frames = max_frames
+        self.pack_metadata = pack_metadata
 
     def __call__(self, batch):
         """
@@ -256,6 +266,11 @@ class TextAudioCollateMultiNSFsid:
             pitch_padded[i, : pitch.size(0)] = pitch
             pitchf_padded[i, : pitchf.size(0)] = pitchf
 
+        if self.pack_metadata:
+            # One shared-memory allocation and one transfer for all four short
+            # integer tensors. Unpack on the device before model execution.
+            metadata = torch.stack((phone_lengths, spec_lengths, wave_lengths, sid))
+            return phone_padded, pitch_padded, pitchf_padded, spec_padded, wave_padded, metadata
         return (
             phone_padded,
             phone_lengths,

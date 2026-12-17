@@ -47,6 +47,29 @@ TPU RMVPE extraction uses compact mode by default. Set `RVC_TPU_PITCH_MODE` befo
 
 The benchmark leaves the WebUI settings unchanged. Set `RVC_TPU_PITCH_MODE=standard` to use the sequential fallback, or unset it to restore compact mode.
 
+## Large TPU training runs
+
+To compare the current single-chip loaders on an extracted experiment, run `env/bin/python -u scripts/benchmark_tpu_training.py --model MODEL --steps 50 --device-checks`. The script uses the experiment's real file list, including any configured mute entries, and reads the sample rate and feature width from its config. Each trial starts with fresh weights and skips checkpoint reads and writes. The script reports synchronized throughput after ten warmup steps and rejects nonfinite mean losses or skipped updates. Omit `--device-checks` to skip the experimental third trial.
+
+Keep the experiment on local storage. After extraction, check the eligible clip and steps-per-epoch counts printed at startup. At batch size four on one chip, 100,000 eligible clips take about 25,000 steps per epoch. Duration limits, accumulation and bucket padding affect this count. The sampler excludes clips with 100 or fewer frames and the loader caps clips at 900 frames. Use slicing for long recordings.
+
+TPU training automatically shares a memory-mapped index in `logs/MODEL/.training-cache` across local ranks and workers. Rank zero checks source sizes and modification times at startup. The first launch builds the index. Keep the ordered file list and speaker mapping fixed when resuming. New extractions assign dense speaker IDs, with the mapping stored in `model_info.json`. For an older sparse dataset without checkpoints, rerun extraction to regenerate its file list.
+
+If many small reads limit throughput, pack the finished experiment once from the repository root. Replace `MODEL` and the example sample rate below. Packing needs approximately one extra copy of the listed audio and label files.
+
+```bash
+python -m rvc.train.training_cache logs/MODEL
+python rvc/train/train.py --model-name MODEL --sample-rate 40000 --gpus tpu \
+  --batch-size 4 --benchmark --total-steps 100
+```
+
+The loader automatically uses matching `.training-shards` files, with one record read per clip. Keep the original files in place. Move the shard directory aside before changing the dataset or repacking. Use `--no-training-cache` to bypass both caches or `--training-cache` to test them on CPU. All ranks need access to the same experiment.
+
+- Tune `--loader-workers` and `--prefetch-factor` per device. The TPU defaults are up to four workers and four queued batches per worker on one chip, two on multiple chips. Use zero workers to load in the trainer process. For the WebUI set `RVC_LOADER_WORKERS` and `RVC_PREFETCH_FACTOR` before launch.
+- Compare the benchmark with and without experimental `--tpu-device-checks` (`RVC_TPU_DEVICE_CHECKS=1`). This uses conditional AdamW updates to avoid reading a scalar back after each backward pass. Skipped updates are reported at logging intervals. With EMA enabled the generator keeps its regular host check. Benchmark mode skips checkpointing and logging, so also verify a save and resume with the target TPU configuration.
+- Index generation switches to incremental MiniBatchKMeans above 200,000 feature frames. This bounds the feature buffer at 32,768 frames during clustering. Results can differ from a full-array fit.
+- In the Colab notebook, use `INCLUDE_DATASET = True` for the initial Drive backup, after changing data and for a full restore. Use `False` between dataset changes to copy models and metadata without rewriting the training archive. Stop training before backup. Local training caches are excluded.
+
 ## Credits
 
 - [Applio](https://github.com/IAHispano/Applio)

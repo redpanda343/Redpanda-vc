@@ -62,7 +62,6 @@ from rvc.train.mel_processing import (
 from rvc.train.utils import (
     HParams,
     load_checkpoint,
-    load_wav_to_torch,
     plot_spectrogram_to_numpy,
     save_checkpoint,
     summarize,
@@ -265,6 +264,17 @@ def parse_arguments(argv=None):
         help="Save the G and D checkpoints every this many steps. The last step always saves them.",
     )
     parser.add_argument("--batch-size", type=int, default=4, help="Clips per GPU per step.")
+    parser.add_argument("--loader-workers", type=int, default=os.getenv("RVC_LOADER_WORKERS"),
+                        help="CPU input workers per device. Use zero for in-process loading.")
+    parser.add_argument("--prefetch-factor", type=int, default=os.getenv("RVC_PREFETCH_FACTOR"),
+                        help="Batches queued per CPU worker (4 for single-chip TPU, 2 for multi-chip).")
+    parser.add_argument("--training-cache", action=argparse.BooleanOptionalAction, default=None,
+                        help="Share length and path metadata across workers (default on TPU).")
+    parser.add_argument(
+        "--tpu-device-checks", action=argparse.BooleanOptionalAction,
+        default=os.getenv("RVC_TPU_DEVICE_CHECKS") == "1",
+        help="Experimental TPU AdamW with on-device nonfinite checks. Compare throughput before enabling.",
+    )
     parser.add_argument(
         "--gpus",
         default="0",
@@ -385,6 +395,10 @@ def parse_arguments(argv=None):
     )
     add_performance_arguments(parser)
     args = parser.parse_args(argv)
+    if args.loader_workers is not None and args.loader_workers < 0:
+        parser.error("--loader-workers must be nonnegative.")
+    if args.prefetch_factor is not None and args.prefetch_factor < 1:
+        parser.error("--prefetch-factor must be positive.")
 
     if args.cuda_graphs and args.torch_compile == "off":
         parser.error("--cuda-graphs requires --torch-compile decoder, discriminator or both.")
@@ -645,13 +659,16 @@ def check_dataset_sample_rate(args, config):
     dataset_format = str(read_model_info(args).get("dataset_format", "wav")).lower()
     if dataset_format not in {"wav", "flac"}:
         dataset_format = "wav"
-    wavs = glob.glob(
-        os.path.join(args.experiment_dir, "sliced_audios", f"*.{dataset_format}")
-    )
-    if not wavs:
+    try:
+        with os.scandir(os.path.join(args.experiment_dir, "sliced_audios")) as files:
+            wav = next((f.path for f in files if f.name.endswith(f".{dataset_format}")), None)
+    except FileNotFoundError:
+        wav = None
+    if not wav:
         print(f"No {dataset_format} file found.")
         return
-    _, sr = load_wav_to_torch(wavs[0])
+    import soundfile as sf
+    sr = sf.info(wav).samplerate
     if sr != config.data.sample_rate:
         print(
             f"Error: Pretrained model sample rate ({config.data.sample_rate} Hz) does not match dataset audio sample rate ({sr} Hz)."
@@ -1130,7 +1147,11 @@ class Trainer:
             and self.grad_accum_steps == 1
             and getattr(args, "torch_compile", "off") in ("decoder", "both")
         )
-        self.workers = max(1, min(4, available_cpu_count() // world_size))
+        self.workers = getattr(args, "loader_workers", None)
+        if self.workers is None:
+            self.workers = max(1, min(4, available_cpu_count() // world_size))
+        queue_depth = 4 if device.type == "tpu" else 8
+        self.prefetch = getattr(args, "prefetch_factor", None) or max(2, queue_depth // world_size)
         self.defer_spec = False
         self.input_stream = None
         self.pending_rng = None
@@ -1139,6 +1160,7 @@ class Trainer:
         self.loss_sums = torch.zeros(6, device=device, dtype=torch.float32)
         self.batch_count = 0
         self.cache = None
+        self.dataset = None
         self.loader = None
         self.last_batch = None
         self.writer = None
@@ -1150,6 +1172,8 @@ class Trainer:
         self.epoch_step = 0
         self.logged_losses = None
         self._skipped_steps = {"D": 0, "G": 0}
+        self.device_checks = device.type == "tpu" and getattr(args, "tpu_device_checks", False)
+        self.device_skips = {}
 
     def _apply_lr_overrides(self):
         if self.args.learning_rate is not None:
@@ -1260,6 +1284,8 @@ class Trainer:
 
         warmup = BENCHMARK_WARMUP
         steps = self.args.total_steps
+        if self.device.type == "tpu":
+            self.benchmark_losses = torch.zeros(2, device=self.device)
         if self.rank == 0:
             print(self.summary(1, 0, None), flush=True)
         clips = 0
@@ -1287,8 +1313,15 @@ class Trainer:
                     clips += batch[0].size(0) * self.world_size
                 if stepped and self.global_step == warmup:
                     start = timestamp()
+                    if self.rank == 0 and self.device.type == "tpu":
+                        print(f"Warmup complete. Timing {steps} optimizer steps.", flush=True)
                 if stepped and self.global_step == warmup + steps:
                     elapsed = timestamp() - start
+                    if self.device.type == "tpu":
+                        # Read only after synchronization, outside the timed loop.
+                        means = self.check_benchmark_updates()
+                        if self.rank == 0:
+                            print(f"Mean losses including warmup | G {means[0]:.4f} | D {means[1]:.4f} | no skipped updates")
                     if self.rank == 0:
                         print(
                             f"Benchmark | {clips} clips in {elapsed:.2f} s | "
@@ -1296,6 +1329,14 @@ class Trainer:
                         )
                     return clips / elapsed
             epoch += 1
+
+    def check_benchmark_updates(self):
+        means = (self.benchmark_losses / self.global_step).cpu().tolist()
+        skips = self._skipped_steps.copy()
+        skips.update((key, int(count.item())) for key, count in self.device_skips.items())
+        if any(skips.values()) or not all(map(math.isfinite, means)):
+            raise RuntimeError(f"Unstable TPU benchmark. Mean G/D losses {means}, skipped {skips}")
+        return means
 
     def summary(self, epoch, start_batch, last_g):
         args, data = self.args, self.config.data
@@ -1346,6 +1387,12 @@ class Trainer:
             options.append(f"torch.compile {args.torch_compile}{backend_suffix}")
         if self.device.type == "tpu":
             options.append(f"TorchTPU {tpu_mode()}")
+            if self.device_checks:
+                options.append("device-side AdamW checks" + (" (D only)" if args.ema_decay else ""))
+        if not self.cache_in_gpu:
+            options.append(f"{self.workers} loader workers per device")
+            if self.workers:
+                options.append(f"prefetch {self.prefetch} batches per worker")
         if self.cuda_graphs:
             options.append("CUDA Graphs requested")
         if self.device.type == "cuda" and args.allow_tf32:
@@ -1427,15 +1474,29 @@ class Trainer:
             and not is_zluda
             and (data.filter_length - data.hop_length) % 2 == 0
         )
-        self.dataset = TextAudioLoaderMultiNSFsid(
-            data, compute_spec=not self.defer_spec
-        )
+        cache = None
+        use_cache = getattr(self.args, "training_cache", None)
+        if use_cache is None:
+            use_cache = self.device.type == "tpu"
+        if use_cache:
+            from rvc.train.training_cache import TrainingCache
+
+            # One process validates/builds the index before the other ranks map it.
+            if self.rank == 0:
+                cache = TrainingCache(data)
+                print("Using packed training shards." if cache.packed else "Using mapped training metadata.")
+            if self.world_size > 1:
+                dist.barrier()
+            if self.rank != 0:
+                cache = TrainingCache(data, prepare=False)
+        self.dataset = TextAudioLoaderMultiNSFsid(data, compute_spec=not self.defer_spec, cache=cache)
         self.collate = TextAudioCollateMultiNSFsid(
             defer_spec=self.defer_spec,
             filter_length=data.filter_length,
             hop_length=data.hop_length,
             pad_to_frames=self.pad_to_frames,
             max_frames=max_frames or None,
+            pack_metadata=use_cache and self.device.type != "cuda",
         )
         self.sampler = DistributedBucketSampler(
             self.dataset,
@@ -1451,6 +1512,13 @@ class Trainer:
                 "Not enough data present in the training set. Perhaps you forgot to slice the audio files in preprocess?"
             )
             sys.exit(1)
+        if self.rank == 0:
+            included = sum(map(len, self.sampler.buckets))
+            steps = math.ceil(len(self.sampler) / self.grad_accum_steps)
+            print(f"{included:,} eligible clips, {len(self.dataset)-included:,} outside buckets, "
+                  f"{self.sampler.total_size-included:,} padding repeats per epoch.")
+            if not self.args.benchmark and self.args.total_steps < steps:
+                print(f"Training stops before one full pass. One epoch takes {steps:,} steps.")
         if not self.cache_in_gpu:
             self.input_stream = (
                 torch.cuda.Stream(device=self.device) if self.device.type == "cuda" else None
@@ -1462,9 +1530,8 @@ class Trainer:
                 pin_memory=self.device.type == "cuda",
                 collate_fn=self.collate,
                 batch_sampler=self.sampler,
-                persistent_workers=True,
-                # Each rank has its own pinned queue of padded audio and features.
-                prefetch_factor=max(2, 8 // self.world_size),
+                persistent_workers=self.workers > 0,
+                prefetch_factor=self.prefetch if self.workers else None,
             )
 
     def build_models(self, last_g, last_d=None):
@@ -1484,6 +1551,13 @@ class Trainer:
                 del ckpt
             except Exception as e:
                 print(f"Failed to load checkpoint: {e}. Using default number of speakers.")
+        if self.dataset is not None:
+            ids = self.dataset.speaker_ids
+            if ids and (min(ids) < 0 or max(ids) >= spk_dim):
+                raise ValueError(
+                    f"Training speaker IDs {min(ids)}–{max(ids)} exceed {spk_dim} embedding rows. "
+                    "Regenerate the file list with feature extraction, keeping checkpoint speaker IDs fixed."
+                )
         # Initialize the full reference embedding before the v2 encoder and D
         # so single-speaker experiments consume the same seeded random draws.
         if args.vocoder == "HiFi-GAN" and not last_g:
@@ -1630,7 +1704,7 @@ class Trainer:
                 self.scaler.load_state_dict(scaler_dict)
             step = extra.get("step")
             if d_extra.get("step") not in (None, step):
-                print(
+                raise ValueError(
                     f"{os.path.basename(last_d)} was saved at step {d_extra['step']}, "
                     f"but {os.path.basename(last_g)} at step {step}."
                 )
@@ -1740,6 +1814,14 @@ class Trainer:
         if not self.cache_in_gpu:
             pending_events = []
             for batch in self.loader:
+                if self.collate.pack_metadata:
+                    frame_count_cpu = float(batch[-1][1].sum().item())
+                    phone, pitch, pitchf, spec, wave, metadata = (
+                        tensor.to(self.device) for tensor in batch
+                    )
+                    phone_len, spec_len, wave_len, sid = metadata.unbind()
+                    yield [phone, phone_len, pitch, pitchf, spec, spec_len, wave, wave_len, sid], frame_count_cpu
+                    continue
                 frame_count_cpu = float(batch[5].sum().item())
                 if self.input_stream is None:
                     yield [tensor.to(self.device) for tensor in batch], frame_count_cpu
@@ -1844,17 +1926,15 @@ class Trainer:
             for group in optimizer.param_groups:
                 group["lr"] = group["initial_lr"] * factor
 
-    def _grads_finite(self, norm):
-        if not isinstance(norm, torch.Tensor):
-            return math.isfinite(norm)
+    def _finite_flag(self, norm):
         finite = torch.isfinite(norm)
         if self.world_size > 1:
             flag = finite.to(dtype=torch.int32)
             if dist.get_backend() == "gloo" and flag.device.type != "cpu":
                 flag = flag.cpu()
             dist.all_reduce(flag, op=dist.ReduceOp.MIN)
-            return bool(flag.item())
-        return bool(finite.item())
+            return flag.to(device=norm.device, dtype=torch.bool)
+        return finite
 
     def finish_optimizer_step(
         self,
@@ -1869,7 +1949,13 @@ class Trainer:
         norm = None
         clip_norm = self.args.grad_clip_norm
         scaler_enabled = self.scaler.is_enabled()
-        check_finite = not scaler_enabled and not self.args.benchmark
+        check_finite = not scaler_enabled and (not self.args.benchmark or self.device.type == "tpu")
+        # EMA has a host-side updates counter. Make this decision on every rank
+        # using the config, since only rank zero owns the EMA itself.
+        masked = (
+            check_finite and self.device_checks and isinstance(optimizer, torch.optim.AdamW)
+            and not (label == "G" and self.args.ema_decay > 0)
+        )
 
         if scaler_enabled:
             if clip_norm > 0:
@@ -1903,7 +1989,9 @@ class Trainer:
             )
             if log_grad_norm and before_clip is not None:
                 before_clip()
-            if check_finite and not self._grads_finite(norm):
+            if check_finite:
+                finite = self._finite_flag(norm)
+            if check_finite and not masked and not finite.item():
                 optimizer.zero_grad(set_to_none=True)
                 self._skipped_steps[label] += 1
                 skipped = self._skipped_steps[label]
@@ -1925,6 +2013,18 @@ class Trainer:
                     )
         if before_step is not None:
             before_step()
+        if masked:
+            from rvc.train.tpu_optimizer import masked_adamw_step
+
+            masked_adamw_step(optimizer, finite)
+            if self.rank == 0:
+                self.device_skips[label] = self.device_skips.get(label, 0) + (~finite).int()
+                if not self.args.benchmark and (log_grad_norm or self.global_step + 1 == self.args.total_steps):
+                    skipped = int(self.device_skips[label].item())
+                    if skipped != self._skipped_steps[label]:
+                        print(f"{label} skipped {skipped} updates so far due to nonfinite gradients.")
+                        self._skipped_steps[label] = skipped
+            return norm if log_grad_norm else None, finite
         optimizer.step()
         return norm if log_grad_norm else None, True
 
@@ -2201,6 +2301,8 @@ class Trainer:
                     if i == len(batches) - 1:
                         spec, ids_slice = generated[2:4]
                         self.last_batch = (spec, ids_slice, generated[1].detach())
+                elif self.device.type == "tpu":
+                    self.benchmark_losses.add_(torch.stack((total.detach(), disc_losses[i])).float())
                 del generated
         finally:
             if self.freeze_discriminator:

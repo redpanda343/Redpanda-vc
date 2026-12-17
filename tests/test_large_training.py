@@ -1,0 +1,257 @@
+import copy
+import json
+import pickle
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+import soundfile as sf
+import torch
+
+from rvc.train.data_utils import DistributedBucketSampler, TextAudioLoaderMultiNSFsid
+from rvc.train.process import index_features
+from rvc.train.tpu_optimizer import masked_adamw_step
+from rvc.train.train import BUCKET_BOUNDARIES, Trainer, parse_arguments
+from rvc.train.training_cache import TrainingCache, pack_experiment
+from rvc.train.utils import HParams
+from shared.extract.preparing_files import generate_filelist
+from shared.preprocess.preprocess import speaker_ids
+from shared.tools.training_backup import sync_experiment
+from scripts.benchmark_tpu_training import training_args
+
+
+class LargeTrainingTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.root = self.base / "experiment"
+        self.root.mkdir()
+        config = Path("rvc/configs/40000.json").read_text()
+        (self.root / "config.json").write_text(config)
+        self.cfg = HParams(**json.loads(config))
+        self.manifest = self.root / "filelist.txt"
+        self.cfg.data.training_files = self.manifest
+
+    def make_data(self, fmt="wav"):
+        for folder in ("sliced_audios", "extracted", "f0", "f0_voiced"):
+            (self.root / folder).mkdir()
+        for i, sid in enumerate((12, 44, 44, 12)):
+            stem = f"{sid}_{i}_0"
+            name = f"{stem}.{fmt}"
+            sf.write(self.root / "sliced_audios" / name, np.full(80000, 0.1 * i), 40000)
+            feat = name if fmt == "flac" else stem
+            np.save(self.root / "extracted" / f"{feat}.npy", np.full((100, 768), i, np.float32))
+            np.save(self.root / "f0" / f"{name}.npy", np.full(200, i + 1, np.int64))
+            np.save(self.root / "f0_voiced" / f"{name}.npy", np.full(200, i, np.float32))
+        (self.root / "model_info.json").write_text(json.dumps({
+            "embedder_model": "contentvec", "dataset_format": fmt,
+            "speakers": {"a": 12, "b": 20, "c": 44},
+        }))
+        generate_filelist(self.root, 40000, 0)
+
+    def test_sparse_and_filtered_speakers(self):
+        self.assertEqual(speaker_ids({"44", "12", "3"}), {"3": 0, "12": 1, "44": 2})
+        self.assertEqual(speaker_ids({"", "0", "8"}), {"": 0, "0": 1, "8": 2})
+        self.make_data()
+        first = self.manifest.read_text()
+        (self.root / "G_1.pth").touch()
+        generate_filelist(self.root, 40000, 0)
+        self.assertEqual(self.manifest.read_text(), first)
+        info = json.loads((self.root / "model_info.json").read_text())
+        self.assertEqual(info["speakers"], {"a": 0, "c": 1})
+        self.assertEqual(info["speakers_id"], 2)
+        for line in first.splitlines():
+            audio, *_, sid = line.split("|")
+            self.assertEqual(int(sid), int(Path(audio).name.startswith("44_")))
+
+    def test_cache_reuses_headers_and_invalidates_changed_audio(self):
+        self.make_data()
+        data = self.cfg.data
+        cache = TrainingCache(data)
+        with patch("soundfile.info", side_effect=AssertionError("reopened a header")):
+            self.assertEqual(len(TrainingCache(data)), 4)
+            self.assertEqual(len(TrainingCache(data, prepare=False)), 4)
+        sf.write(cache[0][0], np.zeros(120000), 40000)
+        self.assertEqual(TrainingCache(data).column("frames")[0], 300)
+        self.manifest.write_text(self.manifest.read_text().splitlines()[1])
+        self.assertEqual(len(TrainingCache(data)), 1)
+
+    def check_shards(self, fmt):
+        self.make_data(fmt)
+        data = self.cfg.data
+        baseline = TextAudioLoaderMultiNSFsid(data)
+        mapped = TextAudioLoaderMultiNSFsid(data, cache=TrainingCache(data))
+        with patch("rvc.train.training_cache.SHARD_BYTES", 100):
+            pack_experiment(self.root)
+        packed = TextAudioLoaderMultiNSFsid(data, cache=TrainingCache(data))
+        self.assertTrue(packed.audiopaths_and_text.packed)
+        self.assertEqual(len(list((self.root / ".training-shards").glob("*.bin"))), 4)
+        for dataset in (mapped, packed):
+            np.testing.assert_array_equal(dataset.lengths, baseline.lengths)
+            dataset[0]
+            wire = pickle.dumps(dataset)
+            self.assertLess(len(wire), 4096)
+            worker = pickle.loads(wire)
+            for i in (3, 0, 2, 1):
+                for expected, actual in zip(baseline[i], worker[i]):
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        np.save(baseline.audiopaths_and_text[0][1], np.ones((50, 768)))
+        with self.assertRaisesRegex(RuntimeError, "Packed inputs changed"):
+            TrainingCache(data)
+
+    def test_packed_flac(self):
+        self.check_shards("flac")
+
+    def test_packed_wav(self):
+        self.check_shards("wav")
+
+    def trainer(self):
+        args = parse_arguments([
+            "--model-name", "test", "--sample-rate", "40000", "--gpus", "cpu",
+            "--batch-size", "1", "--loader-workers", "0", "--training-cache",
+            "--total-steps", "10", "--save-every-steps", "1",
+        ])
+        args.experiment_dir = self.root
+        return Trainer(0, 1, args, self.cfg, torch.device("cpu"))
+
+    def test_no_worker_loader_and_sampler_resume(self):
+        self.make_data()
+        trainer = self.trainer()
+        trainer.build_data()
+        self.assertEqual(trainer.loader.num_workers, 0)
+        self.assertIsNone(trainer.loader.prefetch_factor)
+        packed = list(trainer.batches())
+        self.assertEqual(len(packed), 4)
+        trainer.collate.pack_metadata = False
+        for actual, reference in zip(packed, trainer.batches()):
+            torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+        trainer.sampler.set_epoch(1)
+        batches = list(trainer.sampler)
+        trainer.sampler.set_epoch(1, 2)
+        self.assertEqual(list(trainer.sampler), batches[2:])
+
+    def test_resume_refuses_mixed_checkpoint_steps(self):
+        trainer = self.trainer()
+        trainer.net_d = trainer.net_g = trainer.optim_d = trainer.optim_g = None
+        with patch("rvc.train.train.load_checkpoint", side_effect=[
+            (None, None, None, 1, {}, {"step": step}) for step in (100, 200)
+        ]), self.assertRaisesRegex(ValueError, "saved at step 100"):
+            trainer.restore("G_1.pth", "D_1.pth")
+
+    def test_benchmark_uses_extracted_files_and_requires_tpu(self):
+        with self.assertRaises(FileNotFoundError):
+            training_args(self.root, 4, 50)
+        self.make_data()
+        args = parse_arguments(training_args(self.root, 4, 50))
+        self.assertEqual((args.model_name, args.gpus), ("experiment", "tpu"))
+        self.assertEqual((args.sample_rate, args.version), (40000, "v2"))
+        self.assertTrue(args.benchmark)
+        self.manifest.write_text("mute40000.wav|mute.npy|pitch|voiced|0\n")
+        with self.assertRaisesRegex(ValueError, "No real clips"):
+            training_args(self.root, 4, 50)
+
+    def test_benchmark_rejects_skips_and_nonfinite_loss(self):
+        trainer = self.trainer()
+        trainer.global_step = 2
+        trainer.benchmark_losses = torch.tensor([10.0, 4.0])
+        self.assertEqual(trainer.check_benchmark_updates(), [5.0, 2.0])
+        trainer.device_skips["D"] = torch.tensor(1)
+        with self.assertRaisesRegex(RuntimeError, "skipped"):
+            trainer.check_benchmark_updates()
+        trainer.device_skips.clear()
+        trainer.benchmark_losses[0] = float("nan")
+        with self.assertRaisesRegex(RuntimeError, "Unstable"):
+            trainer.check_benchmark_updates()
+
+    def test_100k_sampler_coverage(self):
+        class Dataset:
+            lengths = np.arange(100003) % 800 + 101
+
+            def __len__(self):
+                return len(self.lengths)
+
+        data = Dataset()
+        seen = set()
+        steps = []
+        for rank in range(8):
+            sampler = DistributedBucketSampler(data, 4, list(BUCKET_BOUNDARIES), 8, rank)
+            steps.append(len(sampler))
+            seen.update(i for batch in sampler for i in batch)
+        self.assertEqual(len(set(steps)), 1)
+        self.assertEqual(len(seen), len(data))
+
+    def test_streaming_kmeans_including_partial_final_batch(self):
+        rng = np.random.default_rng(0)
+        paths = []
+        for i, n in enumerate((4, 39, 8)):
+            path = self.base / f"{i}.npy"
+            np.save(path, rng.standard_normal((n, 3)).astype("f"))
+            paths.append(path)
+        with patch.multiple(index_features, MAX_RAW_FRAMES=20, MAX_CENTERS=5, BATCH_FRAMES=10):
+            fit = index_features.MiniBatchKMeans.partial_fit
+            sizes = []
+
+            def record(model, batch):
+                sizes.append(len(batch))
+                return fit(model, batch)
+
+            with patch.object(index_features.MiniBatchKMeans, "partial_fit", record):
+                centers = index_features.index_vectors(paths, 3, "Auto")
+            self.assertEqual(sizes, [10] * 5 + [1])
+            self.assertEqual(centers.shape, (5, 3))
+            self.assertTrue(np.isfinite(centers).all())
+
+    def test_device_adamw_updates_match_and_skip_without_drift(self):
+        reference = torch.nn.Parameter(torch.tensor([0.35, 1.2]))
+        actual = torch.nn.Parameter(reference.detach().clone())
+        opt = torch.optim.AdamW([actual], betas=(0.8, 0.99), lr=0.001)
+        expected = torch.optim.AdamW([reference], betas=(0.8, 0.99), lr=0.001)
+        for step in range(12):
+            reference.grad = torch.tensor([0.3 * step, -0.2])
+            actual.grad = reference.grad.clone()
+            expected.step()
+            masked_adamw_step(opt, torch.tensor(True))
+            torch.testing.assert_close(actual, reference, rtol=1e-6, atol=1e-7)
+            for key, value in expected.state[reference].items():
+                torch.testing.assert_close(opt.state[actual][key], value)
+            before = actual.detach().clone()
+            state = copy.deepcopy(opt.state_dict())
+            actual.grad.fill_(float("nan"))
+            masked_adamw_step(opt, torch.tensor(False))
+            torch.testing.assert_close(actual, before, rtol=0, atol=0)
+            torch.testing.assert_close(opt.state_dict(), state, rtol=0, atol=0)
+            if step == 5:
+                opt = torch.optim.AdamW([actual])
+                opt.load_state_dict(state)
+
+    def test_trainer_device_checks_no_host_scalar_and_skip(self):
+        trainer = self.trainer()
+        trainer.device_checks = True
+        trainer.scaler = torch.amp.GradScaler(enabled=False)
+        net = torch.nn.Linear(2, 1)
+        optimizer = torch.optim.AdamW(net.parameters())
+        before = copy.deepcopy(net.state_dict())
+        for p in net.parameters():
+            p.grad = torch.full_like(p, float("inf"))
+        with patch.object(torch.Tensor, "item", side_effect=AssertionError("host sync")):
+            trainer.finish_optimizer_step(optimizer, net, False, False, label="D")
+        torch.testing.assert_close(net.state_dict(), before, rtol=0, atol=0)
+        self.assertEqual(int(trainer.device_skips["D"]), 1)
+
+    def test_checkpoint_only_backup_keeps_archived_data(self):
+        self.make_data()
+        drive, restored = self.base / "drive", self.base / "restored"
+        TrainingCache(self.cfg.data)
+        sync_experiment(self.root, drive, "backup")
+        self.assertFalse((drive / ".training-cache").exists())
+        self.assertFalse((drive / "sliced_audios").exists())
+        (self.root / "G_1.pth").write_bytes(b"checkpoint")
+        with patch("shared.tools.training_backup._archive", side_effect=AssertionError):
+            sync_experiment(self.root, drive, "backup", include_dataset=False)
+        sync_experiment(drive, restored, "restore")
+        for source in self.root.rglob("*"):
+            if source.is_file() and ".training-cache" not in source.parts:
+                self.assertEqual(source.read_bytes(), (restored / source.relative_to(self.root)).read_bytes())

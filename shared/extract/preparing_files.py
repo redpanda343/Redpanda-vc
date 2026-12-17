@@ -1,7 +1,7 @@
 import json
 import glob
 import os
-from random import shuffle
+from random import Random
 
 current_directory = os.getcwd()
 
@@ -70,7 +70,7 @@ def generate_filelist(model_path: str, sample_rate: int, include_mutes: int = 2)
         mute_base_path = os.path.join(current_directory, "logs", "mute")
 
     options = []
-    sids = []
+    sids = set()
     if dataset_format == "flac":
         audio_files = sorted(
             filename
@@ -96,8 +96,7 @@ def generate_filelist(model_path: str, sample_rate: int, include_mutes: int = 2)
                 )
 
             sid = name.split("_")[0]
-            if sid not in sids:
-                sids.append(sid)
+            sids.add(sid)
             rel_audio = os.path.relpath(os.path.join(gt_wavs_dir, audio_file))
             rel_feat = os.path.relpath(required_paths[0])
             rel_f0 = os.path.relpath(required_paths[1])
@@ -131,10 +130,9 @@ def generate_filelist(model_path: str, sample_rate: int, include_mutes: int = 2)
         }
         names = gt_wavs_files & feature_files & f0_files & f0nsf_files
 
-        for name in names:
+        for name in sorted(names):
             sid = name.split("_")[0]
-            if sid not in sids:
-                sids.append(sid)
+            sids.add(sid)
 
             # Preserve the existing WAV paths and naming.
             rel_wav = os.path.relpath(f"{os.path.join(gt_wavs_dir, name)}.wav")
@@ -148,6 +146,27 @@ def generate_filelist(model_path: str, sample_rate: int, include_mutes: int = 2)
                     "\\", "/"
                 )
             )
+
+    # A speaker can lose all clips during filtering. Compact the remaining
+    # source IDs, including legacy experiments with numeric folder names.
+    if not sids:
+        raise RuntimeError("No complete training examples found.")
+    sids = sorted(sids, key=lambda sid: (int(sid), sid))
+    remap = {sid: i for i, sid in enumerate(sids)}
+    file_path = os.path.join(model_path, "model_info.json")
+    if os.path.exists(file_path):
+        with open(file_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    else:
+        data = {}
+    if glob.glob(os.path.join(model_path, "G_*.pth")):
+        previous = data.get("speaker_id_map", {sid: int(sid) for sid in sids})
+        if previous != remap:
+            raise RuntimeError("Cannot renumber speakers with existing checkpoints. Use a new experiment.")
+    if any(int(sid) != i for sid, i in remap.items()):
+        for i, line in enumerate(options):
+            paths, sid = line.rsplit("|", 1)
+            options[i] = f"{paths}|{remap[sid]}"
 
     if include_mutes > 0:
         mute_audio_path = os.path.relpath(
@@ -168,26 +187,23 @@ def generate_filelist(model_path: str, sample_rate: int, include_mutes: int = 2)
             raise RuntimeError(f"Mute feature not found: {absolute_mute_feature_path}")
 
         # adding x files per sid
-        for sid in sids * include_mutes:
+        for sid in list(remap.values()) * include_mutes:
             options.append(
                 f"{mute_audio_path}|{mute_feature_path}|{mute_f0_path}|{mute_f0nsf_path}|{sid}"
             )
 
-    file_path = os.path.join(model_path, "model_info.json")
-    if os.path.exists(file_path):
-        with open(file_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    else:
-        data = {}
-    data.update(
-        {
-            "speakers_id": len(sids),
+    data["speaker_id_map"] = remap
+    data["speakers_id"] = len(sids)
+    if "speakers" in data:
+        source = data.setdefault("source_speakers", data["speakers"])
+        data["speakers"] = {
+            name: remap[str(sid)] for name, sid in source.items() if str(sid) in remap
         }
-    )
     with open(file_path, "w") as f:
         json.dump(data, f, indent=4)
 
-    shuffle(options)
+    # Re-extracting the same dataset should preserve mid-epoch resume order.
+    Random(1234).shuffle(options)
 
     with open(os.path.join(model_path, "filelist.txt"), "w") as f:
         f.write("\n".join(options))
