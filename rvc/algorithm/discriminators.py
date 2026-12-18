@@ -19,14 +19,15 @@ class MultiPeriodDiscriminator(torch.nn.Module):
     the input signal at different periods.
 
     Args:
-        use_spectral_norm (bool): Whether to use spectral normalization on all sub-discriminators.
-            Defaults to False.
+        use_spectral_norm (bool): Use spectral normalization for period, resolution
+            and compact scale discriminators. The full MSD has fixed normalization.
         checkpointing (bool): Whether to use gradient checkpointing.
             Defaults to False.
         version (str): Discriminator architecture version ("v1", "v2", or "v3").
             Defaults to "v2".
-        scale_spectral_norm (bool, optional): Override normalization for DiscriminatorS only.
+        scale_spectral_norm (bool, optional): Override normalization for the compact DiscriminatorS.
             Defaults to None (uses use_spectral_norm).
+        full_msd (bool): Replace the compact scale branch with HiFi-GAN's three scales.
     """
 
     def __init__(
@@ -35,6 +36,7 @@ class MultiPeriodDiscriminator(torch.nn.Module):
         checkpointing: bool = False,
         version: str = "v2",
         scale_spectral_norm: Optional[bool] = None,
+        full_msd: bool = False,
     ):
         super().__init__()
 
@@ -50,11 +52,20 @@ class MultiPeriodDiscriminator(torch.nn.Module):
 
         self.checkpointing = checkpointing
         self._compiled_pairs = None
-        use_scale_sn = (
-            use_spectral_norm if scale_spectral_norm is None else scale_spectral_norm
-        )
+        if full_msd:
+            scales = [
+                DiscriminatorS(use_spectral_norm=i == 0, full_msd=True)
+                for i in range(3)
+            ]
+        else:
+            use_scale_sn = (
+                use_spectral_norm if scale_spectral_norm is None else scale_spectral_norm
+            )
+            scales = [DiscriminatorS(use_spectral_norm=use_scale_sn)]
+        self.num_scales = len(scales)
+        self.scale_pool = torch.nn.AvgPool1d(4, 2, padding=2) if full_msd else None
         self.discriminators = torch.nn.ModuleList(
-            [DiscriminatorS(use_spectral_norm=use_scale_sn)]
+            scales
             + [DiscriminatorP(p, use_spectral_norm=use_spectral_norm) for p in periods]
             + [
                 DiscriminatorR(r, use_spectral_norm=use_spectral_norm)
@@ -73,9 +84,9 @@ class MultiPeriodDiscriminator(torch.nn.Module):
 
     def compile_submodules(self, mode: str = "default"):
         # Compile each sub-discriminator's (real, fake) pair separately so
-        # real/fake outputs stay disjoint under CUDA Graphs while each ~33 MB
+        # real/fake outputs stay disjoint under CUDA Graphs while each
         # discriminator still releases gradients to DDP during backward.
-        # Give each closure a distinct code object so the 7-9 sub-discriminators
+        # Give each closure a distinct code object so the sub-discriminators
         # do not share TorchDynamo's default recompile_limit (8).
         # Leave DiscriminatorR eager: torch.stft(..., return_complex=True) triggers
         # TorchInductor's complex-op fallback warning and runs slower than eager.
@@ -96,20 +107,21 @@ class MultiPeriodDiscriminator(torch.nn.Module):
 
     def forward(self, y, y_hat):
         y_d_rs, y_d_gs, fmap_rs, fmap_gs = [], [], [], []
-        if self._compiled_pairs is not None:
-            for pair in self._compiled_pairs:
-                y_d_r, y_d_g, fmap_r, fmap_g = pair(y, y_hat)
-                y_d_rs.append(y_d_r)
-                y_d_gs.append(y_d_g)
-                fmap_rs.append(fmap_r)
-                fmap_gs.append(fmap_g)
-        else:
-            for d in self.discriminators:
-                y_d_r, y_d_g, fmap_r, fmap_g = self._run_sub_discriminator(d, y, y_hat)
-                y_d_rs.append(y_d_r)
-                y_d_gs.append(y_d_g)
-                fmap_rs.append(fmap_r)
-                fmap_gs.append(fmap_g)
+        real, fake = y, y_hat
+        for i, d in enumerate(self.discriminators):
+            # Pool cumulatively for the MSD only. Period and STFT branches use raw audio.
+            if 0 < i < self.num_scales:
+                real, fake = self.scale_pool(real), self.scale_pool(fake)
+            elif i == self.num_scales:
+                real, fake = y, y_hat
+            if self._compiled_pairs is not None:
+                y_d_r, y_d_g, fmap_r, fmap_g = self._compiled_pairs[i](real, fake)
+            else:
+                y_d_r, y_d_g, fmap_r, fmap_g = self._run_sub_discriminator(d, real, fake)
+            y_d_rs.append(y_d_r)
+            y_d_gs.append(y_d_g)
+            fmap_rs.append(fmap_r)
+            fmap_gs.append(fmap_g)
 
         return y_d_rs, y_d_gs, fmap_rs, fmap_gs
 
@@ -123,19 +135,34 @@ class DiscriminatorS(torch.nn.Module):
     convolutional layers that are applied to the input signal.
     """
 
-    def __init__(self, use_spectral_norm: bool = False):
+    def __init__(self, use_spectral_norm: bool = False, full_msd: bool = False):
         super().__init__()
 
         norm_f = spectral_norm if use_spectral_norm else weight_norm
-        self.convs = torch.nn.ModuleList(
-            [
-                norm_f(torch.nn.Conv1d(1, 16, 15, 1, padding=7)),
-                norm_f(torch.nn.Conv1d(16, 64, 41, 4, groups=4, padding=20)),
-                norm_f(torch.nn.Conv1d(64, 256, 41, 4, groups=16, padding=20)),
-                norm_f(torch.nn.Conv1d(256, 1024, 41, 4, groups=64, padding=20)),
-                norm_f(torch.nn.Conv1d(1024, 1024, 41, 4, groups=256, padding=20)),
-                norm_f(torch.nn.Conv1d(1024, 1024, 5, 1, padding=2)),
+        # (input channels, output channels, kernel, stride, groups)
+        if full_msd:
+            # HiFi-GAN, https://github.com/jik876/hifi-gan/blob/master/models.py
+            layers = [
+                (1, 128, 15, 1, 1),
+                (128, 128, 41, 2, 4),
+                (128, 256, 41, 2, 16),
+                (256, 512, 41, 4, 16),
+                (512, 1024, 41, 4, 16),
+                (1024, 1024, 41, 1, 16),
+                (1024, 1024, 5, 1, 1),
             ]
+        else:
+            layers = [
+                (1, 16, 15, 1, 1),
+                (16, 64, 41, 4, 4),
+                (64, 256, 41, 4, 16),
+                (256, 1024, 41, 4, 64),
+                (1024, 1024, 41, 4, 256),
+                (1024, 1024, 5, 1, 1),
+            ]
+        self.convs = torch.nn.ModuleList(
+            norm_f(torch.nn.Conv1d(in_ch, out_ch, k, stride, padding=k // 2, groups=groups))
+            for in_ch, out_ch, k, stride, groups in layers
         )
         self.conv_post = norm_f(torch.nn.Conv1d(1024, 1, 3, 1, padding=1))
         self.lrelu = torch.nn.LeakyReLU(LRELU_SLOPE, inplace=True)

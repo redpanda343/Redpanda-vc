@@ -13,6 +13,7 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from random import randint
+from typing import NamedTuple
 
 import torch
 import torch.distributed as dist
@@ -276,7 +277,12 @@ def parse_arguments(argv=None):
     parser.add_argument(
         "--v3-discriminator",
         action="store_true",
-        help="Use the v3 discriminator (DiscriminatorS + 5 period + 3 multi-resolution STFT discriminators).",
+        help="Use 5 period and 3 multi-resolution STFT discriminators alongside the scale branch.",
+    )
+    parser.add_argument(
+        "--full-msd",
+        action="store_true",
+        help="Replace the compact waveform discriminator with HiFi-GAN's full three-scale MSD.",
     )
     parser.add_argument(
         "--multiscale-mel-loss",
@@ -657,68 +663,78 @@ def build_optimizer_param_groups(model, weight_decay=DEFAULT_WEIGHT_DECAY):
     ]
 
 
-def discriminator_s_uses_spectral_norm(checkpoint_path, default=False):
-    """Inspect a discriminator checkpoint to match DiscriminatorS's normalization; default False (weight_norm) for fresh runs."""
-    if not checkpoint_path or checkpoint_path in ("", "None"):
-        return default
-    try:
-        ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
-        state = ckpt.get("model", ckpt) if isinstance(ckpt, dict) else {}
-    except Exception:
-        return default
-    if any(
-        key.startswith("discriminators.0.")
-        and (
-            key.endswith((".parametrizations.weight.original", ".weight_orig"))
-            or key.endswith(("._u", "._v", ".weight_u", ".weight_v_sn"))
-        )
-        for key in state
-    ):
-        return True
-    if any(
-        key.startswith("discriminators.0.")
-        and key.endswith((".weight_g", ".weight_v", ".original0", ".original1"))
-        for key in state
-    ):
-        return False
-    return default
+class DiscriminatorInfo(NamedTuple):
+    version: str
+    full_msd: bool
+    scale_spectral_norm: bool
 
 
-def discriminator_checkpoint_version(checkpoint_path):
-    """Return 'v1', 'v2', or 'v3' for a discriminator checkpoint, or None if unrecognized."""
-    if not checkpoint_path or checkpoint_path in ("", "None"):
+def discriminator_checkpoint_info(checkpoint_path):
+    """Identify the scale layout and period/STFT branches from tensor metadata."""
+    if not checkpoint_path or checkpoint_path == "None":
         return None
     try:
-        ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+        ckpt = torch.load(checkpoint_path, map_location="meta", weights_only=True)
         state = ckpt.get("model", ckpt) if isinstance(ckpt, dict) else None
     except Exception:
         return None
     if not isinstance(state, dict):
         return None
-    indices = set()
-    disc6_conv0_w = None
-    for key, val in state.items():
-        if not key.startswith("discriminators."):
-            continue
-        parts = key.split(".")
-        if len(parts) < 3 or not parts[1].isdigit():
-            continue
-        idx = int(parts[1])
-        indices.add(idx)
-        if (
-            idx == 6
-            and parts[2] == "convs"
-            and len(parts) >= 4
-            and parts[3] == "0"
-            and key.endswith((".weight", ".weight_v", ".parametrizations.weight.original1"))
-        ):
-            disc6_conv0_w = val
-    if disc6_conv0_w is not None and disc6_conv0_w.ndim == 4 and disc6_conv0_w.shape[-1] == 9:
-        return "v3"
-    if len(indices) == 7:
-        return "v1"
-    if len(indices) == 9:
-        return "v2"
+
+    # Only the full MSD has a seventh convolution in the first scale.
+    full_msd = any(key.startswith("discriminators.0.convs.6.") for key in state)
+    scale_spectral_norm = any(
+        key.startswith("discriminators.0.")
+        and key.endswith((
+            ".parametrizations.weight.original", ".weight_orig", "._u", "._v",
+            ".weight_u", ".weight_v_sn",
+        ))
+        for key in state
+    )
+    indices = {
+        key.split(".")[1]
+        for key in state
+        if key.startswith("discriminators.")
+    }
+    num_scales = 3 if full_msd else 1
+    if len(indices) == num_scales + 6:
+        version = "v1"
+    elif len(indices) == num_scales + 8:
+        # V3 has five period branches followed by STFT kernels of width nine.
+        prefix = f"discriminators.{num_scales + 5}.convs.0."
+        has_stft = any(
+            key.startswith(prefix) and value.ndim == 4 and value.shape[-1] == 9
+            for key, value in state.items()
+        )
+        version = "v3" if has_stft else "v2"
+    else:
+        return None
+    return DiscriminatorInfo(version, full_msd, scale_spectral_norm)
+
+
+def resolve_discriminator_checkpoint(args, last_d, rank):
+    """Skip incompatible default D weights and require a match for custom or resumed D."""
+    source = last_d or args.pretrained_d
+    info = discriminator_checkpoint_info(source)
+    if info is None:
+        return None
+    if info.version == args.disc_version and info.full_msd == args.full_msd:
+        return info
+
+    saved = "full HiFi-GAN MSD" if info.full_msd else "compact scale discriminator"
+    selected = "full HiFi-GAN MSD" if args.full_msd else "compact scale discriminator"
+    message = (
+        f"{os.path.basename(source)} uses {info.version} with {saved}, "
+        f"but training is configured for {args.disc_version} with {selected}."
+    )
+    if last_d or not args.default_pretrained:
+        raise ValueError(
+            f"{message} Match the checkpoint's discriminator settings or start "
+            "a new experiment with compatible weights."
+        )
+    if rank == 0:
+        print(f"{message} Skipping default discriminator weights and training D from scratch.")
+    args.pretrained_d = ""
     return None
 
 
@@ -802,14 +818,6 @@ def main():
         args.pretrained_g, args.pretrained_d = pretrained_selector(
             args.vocoder, args.sample_rate, args.version
         )
-        default_d_version = discriminator_checkpoint_version(args.pretrained_d)
-        if default_d_version is not None and default_d_version != args.disc_version:
-            print(
-                f"Skipping default pretrained discriminator {os.path.basename(args.pretrained_d)} "
-                f"({default_d_version}) because {args.disc_version} discriminator is selected; "
-                "initializing discriminator from scratch."
-            )
-            args.pretrained_d = ""
 
     if world_size > 1:
         os.environ["MASTER_ADDR"] = "127.0.0.1"
@@ -1156,6 +1164,8 @@ class Trainer:
         options = []
         if args.v3_discriminator:
             options.append("v3 discriminator")
+        if args.full_msd:
+            options.append("full HiFi-GAN MSD")
         if args.multiscale_mel_loss:
             options.append("multiscale mel loss")
         if args.torch_compile != "off":
@@ -1286,6 +1296,7 @@ class Trainer:
         from rvc.algorithm.synthesizers import Synthesizer
 
         config, args = self.config, self.args
+        disc_info = resolve_discriminator_checkpoint(args, last_d, self.rank)
         if last_g:
             ckpt = torch.load(last_g, map_location="cpu", weights_only=True)
             spk_dim = ckpt["model"]["emb_g.weight"].shape[0]
@@ -1325,20 +1336,20 @@ class Trainer:
             )
             config.model.spk_embed_dim = spk_dim
         net_g = net_g.to(self.device)
-        disc_source = last_d or args.pretrained_d
-        # Use weight_norm on DiscriminatorS for fresh runs: PyTorch's flat
+        # Use weight_norm on compact DiscriminatorS for fresh runs: PyTorch's flat
         # spectral_norm divides all 256 independent groups in convs.1..4 by one
         # global singular value, causing winner-take-all DC-channel collapse.
         # Still detect spectral_norm when resuming checkpoints that used it.
         scale_spectral_norm = (
             config.model.use_spectral_norm
-            or discriminator_s_uses_spectral_norm(disc_source, default=False)
+            or (disc_info is not None and disc_info.scale_spectral_norm)
         )
         net_d = MultiPeriodDiscriminator(
             config.model.use_spectral_norm,
             checkpointing=args.checkpointing,
             version=args.disc_version,
             scale_spectral_norm=scale_spectral_norm,
+            full_msd=args.full_msd,
         ).to(self.device)
         if args.torch_compile != "off":
             if (

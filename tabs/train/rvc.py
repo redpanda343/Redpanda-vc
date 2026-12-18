@@ -719,7 +719,15 @@ def rvc_train_tab():
                     v3_discriminator = gr.Checkbox(
                         label=i18n("V3 Discriminator"),
                         info=i18n(
-                            "Use the v3 discriminator (DiscriminatorS + 5 period + 3 multi-resolution STFT discriminators) instead of the default version discriminator. If default pretrained D does not match v3, D starts from scratch."
+                            "Use 5 period and 3 multi-resolution STFT discriminators alongside the scale branch. If the default pretrained discriminator is incompatible, it starts from scratch."
+                        ),
+                        value=False,
+                        interactive=True,
+                    )
+                    full_msd = gr.Checkbox(
+                        label=i18n("Full HiFi-GAN MSD"),
+                        info=i18n(
+                            "Replace the compact waveform discriminator with three scales. Uses more VRAM. Incompatible default discriminator weights are skipped. Keep this setting the same when resuming."
                         ),
                         value=False,
                         interactive=True,
@@ -1012,6 +1020,7 @@ def rvc_train_tab():
                 diagnostics,
                 use_v3_disc,
                 use_multiscale_mel,
+                use_full_msd,
             ) = args
             message = start_train_script(
                 *arguments,
@@ -1036,6 +1045,7 @@ def rvc_train_tab():
                 grad_clip_norm=clip_norm if clip_norm is not None else 0.0,
                 v3_discriminator=use_v3_disc,
                 multiscale_mel_loss=use_multiscale_mel,
+                full_msd=use_full_msd,
             )
             gr.Info(message)
             return training_ui_state(args[0])
@@ -1389,6 +1399,7 @@ def rvc_train_tab():
                     nccl_diagnostics,
                     v3_discriminator,
                     multiscale_mel_loss,
+                    full_msd,
                 ],
                 outputs=training_outputs,
             ).then(**wake_training_timer)

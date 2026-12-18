@@ -670,6 +670,7 @@ def _build_train_command(
     grad_clip_norm: float = 0.0,
     v3_discriminator: bool = False,
     multiscale_mel_loss: bool = False,
+    full_msd: bool = False,
 ):
     if version not in {"v1", "v2"}:
         raise ValueError(f"Unsupported RVC version: {version}")
@@ -771,6 +772,7 @@ def _build_train_command(
         ("--ddp-autotune", ddp_autotune),
         ("--nccl-diagnostics", nccl_diagnostics),
         ("--v3-discriminator", v3_discriminator),
+        ("--full-msd", full_msd),
         ("--multiscale-mel-loss", multiscale_mel_loss),
     ):
         if enabled:
@@ -821,6 +823,7 @@ def run_train_script(
     grad_clip_norm: float = 0.0,
     v3_discriminator: bool = False,
     multiscale_mel_loss: bool = False,
+    full_msd: bool = False,
 ):
     command = _build_train_command(
         model_name,
@@ -863,6 +866,7 @@ def run_train_script(
         grad_clip_norm=grad_clip_norm,
         v3_discriminator=v3_discriminator,
         multiscale_mel_loss=multiscale_mel_loss,
+        full_msd=full_msd,
     )
     result = subprocess.run(command)
     if result.returncode != 0:
@@ -932,6 +936,7 @@ def start_train_script(
     grad_clip_norm: float = 0.0,
     v3_discriminator: bool = False,
     multiscale_mel_loss: bool = False,
+    full_msd: bool = False,
 ):
     command = _build_train_command(
         model_name,
@@ -974,6 +979,7 @@ def start_train_script(
         grad_clip_norm=grad_clip_norm,
         v3_discriminator=v3_discriminator,
         multiscale_mel_loss=multiscale_mel_loss,
+        full_msd=full_msd,
     )
 
     on_success = None
@@ -1699,7 +1705,12 @@ def extract(**kwargs):
     "--v3-discriminator",
     is_flag=True,
     default=False,
-    help="Use the v3 discriminator (DiscriminatorS + 5 period + 3 multi-resolution STFT discriminators).",
+    help="Use 5 period and 3 multi-resolution STFT discriminators alongside the scale branch.",
+)
+@click.option(
+    "--full-msd",
+    is_flag=True,
+    help="Replace the compact waveform discriminator with HiFi-GAN's full three-scale MSD.",
 )
 @click.option(
     "--multiscale-mel-loss",
@@ -1749,6 +1760,7 @@ def train(**kwargs):
         d_lr_ratio=kwargs["d_lr_ratio"],
         grad_clip_norm=kwargs["grad_clip_norm"],
         v3_discriminator=kwargs["v3_discriminator"],
+        full_msd=kwargs["full_msd"],
         multiscale_mel_loss=kwargs["multiscale_mel_loss"],
     )
     click.echo(result)

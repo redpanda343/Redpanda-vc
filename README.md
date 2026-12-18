@@ -15,6 +15,12 @@ A fork of [Applio](https://github.com/IAHispano/Applio) for training RVC voice m
 
 New HiFi-GAN generators start with a trainable NSF source gain of `-0.8` to keep the pitch signal strong at initialization. Pretrained and resumed generators keep their saved gain, even when you reset the optimizer.
 
+## Full HiFi-GAN multi-scale discriminator
+
+Enable **Training → Advanced Settings → Full HiFi-GAN MSD** or pass `--full-msd` to either training CLI. The three waveform discriminators process the original audio and two successively downsampled copies. This uses more VRAM than the default compact discriminator. The period and optional V3 STFT branches stay unchanged.
+
+The trainer keeps the default pretrained generator and skips incompatible default discriminator weights. For custom discriminator weights or a resumed run, match the checkpoint's **Full HiFi-GAN MSD** and **V3 Discriminator** settings.
+
 ## Multi-speaker training
 
 Numeric speaker folders keep their IDs. The trainer reserves a row for every ID from zero through the highest ID in the file list, including gaps. Use consecutive IDs starting at zero to minimize memory use. Existing file lists work without re-extracting features.
@@ -33,6 +39,7 @@ Keep speaker IDs stable when resuming. If new IDs exceed the checkpoint's capaci
 - [Applio](https://github.com/IAHispano/Applio)
 - [ContentVec](https://github.com/auspicious3000/contentvec/)
 - [FireRedVAD](https://github.com/FireRedTeam/FireRedVAD)
+- [HiFi-GAN](https://github.com/jik876/hifi-gan) by Jungil Kong (multi-scale discriminator, MIT)
 - [Retrieval-based-Voice-Conversion-WebUI](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI)
 - [RMVPE](https://github.com/yxlllc/RMVPE)
 - [RVC-Realtime-GUI](https://github.com/niel-blue/RVC-Realtime-GUI/)
