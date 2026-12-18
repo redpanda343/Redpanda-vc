@@ -1,5 +1,6 @@
 """CUDA training options. Keep benchmarking workers isolated from the real run."""
 
+import argparse
 import copy
 import os
 import subprocess
@@ -25,8 +26,8 @@ def add_performance_arguments(parser):
         help="Allow TF32 for FP32 matrix multiplications and convolutions on Ampere or newer GPUs.",
     )
     parser.add_argument(
-        "--cudnn-benchmark", action="store_true", default=os.name == "nt",
-        help="Benchmark convolution algorithms on new shapes.",
+        "--cudnn-benchmark", action=argparse.BooleanOptionalAction, default=True,
+        help="Benchmark convolution algorithms on new shapes (enabled by default).",
     )
     parser.add_argument(
         "--pad-to-frames", type=int, default=0,

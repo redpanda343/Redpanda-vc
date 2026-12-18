@@ -661,7 +661,7 @@ def _build_train_command(
     torch_compile: str = "off",
     cuda_graphs: bool = False,
     allow_tf32: bool = False,
-    cudnn_benchmark: bool = False,
+    cudnn_benchmark: bool = True,
     pad_to_frames: int = 0,
     ddp_autotune: bool = False,
     nccl_diagnostics: bool = False,
@@ -748,6 +748,7 @@ def _build_train_command(
         str(int(pad_to_frames)),
         "--grad-clip-norm",
         str(float(grad_clip_norm)),
+        "--cudnn-benchmark" if cudnn_benchmark else "--no-cudnn-benchmark",
     ]
     if learning_rate is not None and float(learning_rate) > 0:
         command += ["--learning-rate", str(float(learning_rate))]
@@ -767,7 +768,6 @@ def _build_train_command(
         ("--checkpointing", checkpointing),
         ("--cuda-graphs", cuda_graphs),
         ("--allow-tf32", allow_tf32),
-        ("--cudnn-benchmark", cudnn_benchmark),
         ("--ddp-autotune", ddp_autotune),
         ("--nccl-diagnostics", nccl_diagnostics),
         ("--v3-discriminator", v3_discriminator),
@@ -812,7 +812,7 @@ def run_train_script(
     torch_compile: str = "off",
     cuda_graphs: bool = False,
     allow_tf32: bool = False,
-    cudnn_benchmark: bool = False,
+    cudnn_benchmark: bool = True,
     pad_to_frames: int = 0,
     ddp_autotune: bool = False,
     nccl_diagnostics: bool = False,
@@ -923,7 +923,7 @@ def start_train_script(
     torch_compile: str = "off",
     cuda_graphs: bool = False,
     allow_tf32: bool = False,
-    cudnn_benchmark: bool = False,
+    cudnn_benchmark: bool = True,
     pad_to_frames: int = 0,
     ddp_autotune: bool = False,
     nccl_diagnostics: bool = False,
@@ -1686,7 +1686,12 @@ def extract(**kwargs):
 )
 @click.option("--cuda-graphs", is_flag=True, help="Request CUDA graphs for compiled modules.")
 @click.option("--allow-tf32", is_flag=True, help="Allow TF32 matrix operations and convolutions.")
-@click.option("--cudnn-benchmark", is_flag=True, help="Tune convolution algorithms per shape.")
+@click.option(
+    "--cudnn-benchmark/--no-cudnn-benchmark",
+    default=True,
+    show_default=True,
+    help="Tune convolution algorithms per shape.",
+)
 @click.option("--pad-to-frames", type=click.IntRange(0, 900), default=0, help="Frame padding multiple.")
 @click.option("--ddp-autotune", is_flag=True, help="Benchmark DDP bucket sizes before training.")
 @click.option("--nccl-diagnostics", is_flag=True, help="Show GPU topology and NCCL transport logs.")

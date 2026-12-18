@@ -918,7 +918,7 @@ def rvc_train_tab():
                     )
                     cudnn_benchmark = gr.Checkbox(
                         label=i18n("cuDNN autotuning"),
-                        value=False,
+                        value=True,
                         info=i18n("Tests convolution algorithms for each new shape. Works best with repeated shapes."),
                     )
                     allow_tf32 = gr.Checkbox(

@@ -19,6 +19,7 @@ New HiFi-GAN generators start with a trainable NSF source gain of `-0.8` to keep
 
 - Set **GPU Number** under **Training → Advanced Settings** (e.g. `0-1`). Batch size and duration limits apply **per GPU**.
 - Optional multi-GPU and Linux CUDA tuning settings are under **Training → Advanced Settings** (gradient accumulation, DDP gradient precision, `torch.compile`, CUDA Graphs, frame padding, cuDNN autotuning, TF32, DDP bucket autotuning, and NCCL diagnostics).
+- CUDA training enables cuDNN autotuning by default. It works best with repeated input shapes and can increase startup time and peak VRAM use. To disable it, uncheck **cuDNN autotuning** in the Linux WebUI or pass `--no-cudnn-benchmark` to either training CLI.
 - Run `python rvc/train/train.py --help` for all CLI flags, or pass `--benchmark` to measure throughput without writing checkpoints.
 
 ## Credits
