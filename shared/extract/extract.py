@@ -186,7 +186,10 @@ def _save_emb_result(inp_path, opt_emb, feats_out, expected_dim, device):
             )
         if not np.isfinite(feats_out).all():
             raise RuntimeError(f"{inp_path} produced non-finite values.")
-        save_npy(opt_emb, feats_out)
+        feats_fp16 = np.asarray(feats_out, dtype=np.float16)
+        if not np.isfinite(feats_fp16).all():
+            raise RuntimeError(f"{inp_path} overflowed float16 feature storage.")
+        save_npy(opt_emb, feats_fp16)
     except Exception as error:
         raise RuntimeError(
             f"An error occurred extracting features for {inp_path} on {device}: {error}"
