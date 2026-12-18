@@ -86,6 +86,28 @@ def _adapt_optimizer_state(optimizer_state, optimizer, model, reset_state=False)
     )
 
 
+def _extend_speaker_rows(checkpoint, target):
+    """Append initialized rows to a legacy generator without moving existing IDs."""
+    key = "emb_g.weight"
+    saved = checkpoint["model"].get(key)
+    if saved is None:
+        return None
+    weight = target.emb_g.weight
+    if saved.shape == weight.shape:
+        return None
+    if saved.ndim != 2 or saved.shape[1] != weight.shape[1] or len(saved) > len(weight):
+        raise ValueError(f"Incompatible speaker embedding {saved.shape} for {weight.shape}.")
+    extra = weight.detach()[len(saved):].cpu()
+    checkpoint["model"][key] = torch.cat((saved, extra.to(saved.dtype)))
+    ema = checkpoint.get("ema")
+    if ema is not None:
+        previous = ema["weights"][key]
+        if previous.shape != saved.shape:
+            raise ValueError("Generator and EMA speaker embeddings have different shapes.")
+        ema["weights"][key] = torch.cat((previous, extra.to(previous.dtype)))
+    return saved.shape
+
+
 def load_checkpoint(checkpoint_path, model, optimizer=None, load_opt=1, reset_state=False):
     """
     Load a checkpoint into a model and optionally the optimizer.
@@ -121,6 +143,7 @@ def load_checkpoint(checkpoint_path, model, optimizer=None, load_opt=1, reset_st
             f"(missing: {', '.join(missing[:5]) or 'none'}; "
             f"unexpected: {', '.join(unexpected[:5]) or 'none'})."
         )
+    old_speaker_shape = _extend_speaker_rows(checkpoint_dict, target)
     target.load_state_dict(saved_state_dict)
 
     if optimizer and load_opt == 1:
@@ -132,6 +155,15 @@ def load_checkpoint(checkpoint_path, model, optimizer=None, load_opt=1, reset_st
                 reset_state=reset_state,
             )
         )
+        if old_speaker_shape is not None:
+            # Resolve by parameter after legacy optimizer groups are adapted.
+            # Only row-shaped buffers grow. Keep the original step counter.
+            weight = target.emb_g.weight
+            state = optimizer.state.get(weight, {})
+            for key, value in state.items():
+                if isinstance(value, torch.Tensor) and value.shape == old_speaker_shape:
+                    extra = value.new_zeros((len(weight) - len(value), weight.shape[1]))
+                    state[key] = torch.cat((value, extra))
 
     return (
         model,

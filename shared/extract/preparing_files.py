@@ -70,7 +70,7 @@ def generate_filelist(model_path: str, sample_rate: int, include_mutes: int = 2)
         mute_base_path = os.path.join(current_directory, "logs", "mute")
 
     options = []
-    sids = []
+    sids = set()
     if dataset_format == "flac":
         audio_files = sorted(
             filename
@@ -96,8 +96,7 @@ def generate_filelist(model_path: str, sample_rate: int, include_mutes: int = 2)
                 )
 
             sid = name.split("_")[0]
-            if sid not in sids:
-                sids.append(sid)
+            sids.add(int(sid))
             rel_audio = os.path.relpath(os.path.join(gt_wavs_dir, audio_file))
             rel_feat = os.path.relpath(required_paths[0])
             rel_f0 = os.path.relpath(required_paths[1])
@@ -133,8 +132,7 @@ def generate_filelist(model_path: str, sample_rate: int, include_mutes: int = 2)
 
         for name in names:
             sid = name.split("_")[0]
-            if sid not in sids:
-                sids.append(sid)
+            sids.add(int(sid))
 
             # Preserve the existing WAV paths and naming.
             rel_wav = os.path.relpath(f"{os.path.join(gt_wavs_dir, name)}.wav")
@@ -168,7 +166,7 @@ def generate_filelist(model_path: str, sample_rate: int, include_mutes: int = 2)
             raise RuntimeError(f"Mute feature not found: {absolute_mute_feature_path}")
 
         # adding x files per sid
-        for sid in sids * include_mutes:
+        for sid in sorted(sids) * include_mutes:
             options.append(
                 f"{mute_audio_path}|{mute_feature_path}|{mute_f0_path}|{mute_f0nsf_path}|{sid}"
             )
@@ -181,7 +179,7 @@ def generate_filelist(model_path: str, sample_rate: int, include_mutes: int = 2)
         data = {}
     data.update(
         {
-            "speakers_id": len(sids),
+            "speakers_id": max(sids, default=-1) + 1,
         }
     )
     with open(file_path, "w") as f:

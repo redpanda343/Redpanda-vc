@@ -37,9 +37,14 @@ class TextAudioLoaderMultiNSFsid(torch.utils.data.Dataset):
         """
         audiopaths_and_text_new = []
         lengths = []
+        self.speaker_ids = set()
         for audiopath, text, pitch, pitchf, dv in self.audiopaths_and_text:
             if self.min_text_len <= len(text) and len(text) <= self.max_text_len:
-                audiopaths_and_text_new.append([audiopath, text, pitch, pitchf, dv])
+                sid = int(dv)
+                if sid < 0:
+                    raise ValueError(f"Negative speaker ID {sid} for {audiopath}")
+                self.speaker_ids.add(sid)
+                audiopaths_and_text_new.append([audiopath, text, pitch, pitchf, sid])
                 audio_info = sf.info(audiopath)
                 if audio_info.format == "FLAC" or audio_info.subtype in {"FLOAT", "PCM_16"}:
                     length = audio_info.frames // self.hop_length
@@ -48,20 +53,6 @@ class TextAudioLoaderMultiNSFsid(torch.utils.data.Dataset):
                 lengths.append(min(length, self.max_sample_frames))
         self.audiopaths_and_text = audiopaths_and_text_new
         self.lengths = lengths
-
-    def get_sid(self, sid):
-        """
-        Converts speaker ID to a LongTensor.
-
-        Args:
-            sid (str): Speaker ID.
-        """
-        try:
-            sid = torch.LongTensor([int(sid)])
-        except ValueError as error:
-            print(f"Error converting speaker ID '{sid}' to integer. Exception: {error}")
-            sid = torch.LongTensor([0])
-        return sid
 
     def get_audio_text_pair(self, audiopath_and_text):
         """
@@ -78,7 +69,7 @@ class TextAudioLoaderMultiNSFsid(torch.utils.data.Dataset):
 
         phone, pitch, pitchf = self.get_labels(phone, pitch, pitchf)
         spec, wav = self.get_audio(file)
-        dv = self.get_sid(dv)
+        dv = torch.LongTensor([dv])
 
         len_phone = phone.size()[0]
         if self.compute_spec:

@@ -958,6 +958,7 @@ class Trainer:
         self.loss_sums = torch.zeros(6, device=device, dtype=torch.float32)
         self.batch_count = 0
         self.cache = None
+        self.dataset = None
         self.loader = None
         self.last_batch = None
         self.writer = None
@@ -1122,12 +1123,16 @@ class Trainer:
             else "FP32"
         )
         device = f"GPU {args.gpus}" if self.device.type == "cuda" else self.device.type.upper()
-        speakers = self.config.model.spk_embed_dim
+        rows = self.config.model.spk_embed_dim
+        speakers = len(self.dataset.speaker_ids) if self.dataset is not None else rows
+        speaker_summary = f"{speakers} speaker{'' if speakers == 1 else 's'}"
+        if speakers != rows:
+            speaker_summary += f" ({rows} embedding rows)"
         steps_per_epoch = math.ceil(len(self.sampler) / self.grad_accum_steps)
         parts = [
             args.model_name,
             f"{args.vocoder} {data.sample_rate} Hz {args.version}",
-            f"{speakers} speaker{'' if speakers == 1 else 's'}",
+            speaker_summary,
             f"{device} {precision}",
             f"batch {args.batch_size} per device, {steps_per_epoch} steps per epoch",
         ]
@@ -1281,18 +1286,18 @@ class Trainer:
         from rvc.algorithm.synthesizers import Synthesizer
 
         config, args = self.config, self.args
-        spk_dim = config.model.spk_embed_dim
-        try:
-            spk_dim = read_model_info(args)["speakers_id"]
-        except Exception as e:
-            print(f"Could not load model info file: {e}. Using defaults.")
         if last_g:
-            try:
-                ckpt = torch.load(last_g, map_location="cpu", weights_only=True)
-                spk_dim = ckpt["model"]["emb_g.weight"].shape[0]
-                del ckpt
-            except Exception as e:
-                print(f"Failed to load checkpoint: {e}. Using default number of speakers.")
+            ckpt = torch.load(last_g, map_location="cpu", weights_only=True)
+            spk_dim = ckpt["model"]["emb_g.weight"].shape[0]
+            del ckpt
+        else:
+            spk_dim = int(read_model_info(args).get("speakers_id", config.model.spk_embed_dim))
+
+        # Numeric folders keep their IDs, and filtering can leave gaps. Older
+        # metadata only counted distinct speakers. Never shrink a resumed table.
+        if self.dataset is not None:
+            required = max(self.dataset.speaker_ids, default=-1) + 1
+            spk_dim = max(spk_dim, required)
         # Initialize the full reference embedding before the v2 encoder and D
         # so single-speaker experiments consume the same seeded random draws.
         if args.vocoder == "HiFi-GAN" and not last_g:

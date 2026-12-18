@@ -15,6 +15,12 @@ A fork of [Applio](https://github.com/IAHispano/Applio) for training RVC voice m
 
 New HiFi-GAN generators start with a trainable NSF source gain of `-0.8` to keep the pitch signal strong at initialization. Pretrained and resumed generators keep their saved gain, even when you reset the optimizer.
 
+## Multi-speaker training
+
+Numeric speaker folders keep their IDs. The trainer reserves a row for every ID from zero through the highest ID in the file list, including gaps. Use consecutive IDs starting at zero to minimize memory use. Existing file lists work without re-extracting features.
+
+Keep speaker IDs stable when resuming. If new IDs exceed the checkpoint's capacity, the trainer adds rows with fresh weights and zero optimizer moments while preserving existing rows.
+
 ## Multi-GPU training
 
 - Set **GPU Number** under **Training → Advanced Settings** (e.g. `0-1`). Batch size and duration limits apply **per GPU**.
