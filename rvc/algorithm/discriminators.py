@@ -40,7 +40,7 @@ class MultiPeriodDiscriminator(torch.nn.Module):
             resolutions = []
         elif version == "v3":
             periods = [2, 3, 5, 7, 11]
-            resolutions = [[1024, 120, 600], [2048, 240, 1200], [512, 50, 240]]
+            resolutions = [[1024, 120, 600], [2048, 220, 1100], [512, 50, 240]]
 
         self.checkpointing = checkpointing
         self._compiled_pairs = None
