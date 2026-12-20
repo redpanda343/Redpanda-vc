@@ -20,13 +20,13 @@ class MultiPeriodDiscriminator(torch.nn.Module):
 
     Args:
         use_spectral_norm (bool): Use spectral normalization for period, resolution
-            and compact scale discriminators. The full MSD has fixed normalization.
+            and scale discriminators.
         checkpointing (bool): Whether to use gradient checkpointing.
             Defaults to False.
         version (str): Discriminator architecture version ("v1", "v2", or "v3").
             Defaults to "v2".
-        scale_spectral_norm (bool, optional): Override normalization for the compact DiscriminatorS.
-            Defaults to None (uses use_spectral_norm).
+        scale_spectral_norm (bool, optional): Override normalization for the first
+            scale discriminator (MSD-0). Defaults to None (uses use_spectral_norm).
         full_msd (bool): Replace the compact scale branch with HiFi-GAN's three scales.
     """
 
@@ -52,15 +52,17 @@ class MultiPeriodDiscriminator(torch.nn.Module):
 
         self.checkpointing = checkpointing
         self._compiled_pairs = None
+        use_scale_sn = (
+            use_spectral_norm if scale_spectral_norm is None else scale_spectral_norm
+        )
         if full_msd:
             scales = [
-                DiscriminatorS(use_spectral_norm=i == 0, full_msd=True)
+                DiscriminatorS(
+                    use_spectral_norm=(i == 0 and use_scale_sn), full_msd=True
+                )
                 for i in range(3)
             ]
         else:
-            use_scale_sn = (
-                use_spectral_norm if scale_spectral_norm is None else scale_spectral_norm
-            )
             scales = [DiscriminatorS(use_spectral_norm=use_scale_sn)]
         self.num_scales = len(scales)
         self.scale_pool = torch.nn.AvgPool1d(4, 2, padding=2) if full_msd else None
