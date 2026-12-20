@@ -1,9 +1,7 @@
-from typing import Optional
-
 import torch
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
-from torch.nn.utils.parametrizations import spectral_norm, weight_norm
+from torch.nn.utils.parametrizations import weight_norm
 
 from rvc.algorithm.commons import get_padding
 from rvc.algorithm.residuals import LRELU_SLOPE
@@ -19,23 +17,17 @@ class MultiPeriodDiscriminator(torch.nn.Module):
     the input signal at different periods.
 
     Args:
-        use_spectral_norm (bool): Use spectral normalization for period, resolution
-            and scale discriminators.
         checkpointing (bool): Whether to use gradient checkpointing.
             Defaults to False.
         version (str): Discriminator architecture version ("v1", "v2", or "v3").
             Defaults to "v2".
-        scale_spectral_norm (bool, optional): Override normalization for the first
-            scale discriminator (MSD-0). Defaults to None (uses use_spectral_norm).
         full_msd (bool): Replace the compact scale branch with HiFi-GAN's three scales.
     """
 
     def __init__(
         self,
-        use_spectral_norm: bool = False,
         checkpointing: bool = False,
         version: str = "v2",
-        scale_spectral_norm: Optional[bool] = None,
         full_msd: bool = False,
     ):
         super().__init__()
@@ -52,27 +44,16 @@ class MultiPeriodDiscriminator(torch.nn.Module):
 
         self.checkpointing = checkpointing
         self._compiled_pairs = None
-        use_scale_sn = (
-            use_spectral_norm if scale_spectral_norm is None else scale_spectral_norm
-        )
         if full_msd:
-            scales = [
-                DiscriminatorS(
-                    use_spectral_norm=(i == 0 and use_scale_sn), full_msd=True
-                )
-                for i in range(3)
-            ]
+            scales = [DiscriminatorS(full_msd=True) for _ in range(3)]
         else:
-            scales = [DiscriminatorS(use_spectral_norm=use_scale_sn)]
+            scales = [DiscriminatorS()]
         self.num_scales = len(scales)
         self.scale_pool = torch.nn.AvgPool1d(4, 2, padding=2) if full_msd else None
         self.discriminators = torch.nn.ModuleList(
             scales
-            + [DiscriminatorP(p, use_spectral_norm=use_spectral_norm) for p in periods]
-            + [
-                DiscriminatorR(r, use_spectral_norm=use_spectral_norm)
-                for r in resolutions
-            ]
+            + [DiscriminatorP(p) for p in periods]
+            + [DiscriminatorR(r) for r in resolutions]
         )
 
     def _run_sub_discriminator(self, d, y, y_hat):
@@ -137,10 +118,9 @@ class DiscriminatorS(torch.nn.Module):
     convolutional layers that are applied to the input signal.
     """
 
-    def __init__(self, use_spectral_norm: bool = False, full_msd: bool = False):
+    def __init__(self, full_msd: bool = False):
         super().__init__()
 
-        norm_f = spectral_norm if use_spectral_norm else weight_norm
         # (input channels, output channels, kernel, stride, groups)
         if full_msd:
             # HiFi-GAN, https://github.com/jik876/hifi-gan/blob/master/models.py
@@ -163,10 +143,10 @@ class DiscriminatorS(torch.nn.Module):
                 (1024, 1024, 5, 1, 1),
             ]
         self.convs = torch.nn.ModuleList(
-            norm_f(torch.nn.Conv1d(in_ch, out_ch, k, stride, padding=k // 2, groups=groups))
+            weight_norm(torch.nn.Conv1d(in_ch, out_ch, k, stride, padding=k // 2, groups=groups))
             for in_ch, out_ch, k, stride, groups in layers
         )
-        self.conv_post = norm_f(torch.nn.Conv1d(1024, 1, 3, 1, padding=1))
+        self.conv_post = weight_norm(torch.nn.Conv1d(1024, 1, 3, 1, padding=1))
         self.lrelu = torch.nn.LeakyReLU(LRELU_SLOPE, inplace=True)
 
     def forward(self, x):
@@ -193,7 +173,6 @@ class DiscriminatorP(torch.nn.Module):
         period (int): Period of the discriminator.
         kernel_size (int): Kernel size of the convolutional layers. Defaults to 5.
         stride (int): Stride of the convolutional layers. Defaults to 3.
-        use_spectral_norm (bool): Whether to use spectral normalization. Defaults to False.
     """
 
     def __init__(
@@ -201,11 +180,9 @@ class DiscriminatorP(torch.nn.Module):
         period: int,
         kernel_size: int = 5,
         stride: int = 3,
-        use_spectral_norm: bool = False,
     ):
         super().__init__()
         self.period = period
-        norm_f = spectral_norm if use_spectral_norm else weight_norm
 
         in_channels = [1, 32, 128, 512, 1024]
         out_channels = [32, 128, 512, 1024, 1024]
@@ -213,7 +190,7 @@ class DiscriminatorP(torch.nn.Module):
 
         self.convs = torch.nn.ModuleList(
             [
-                norm_f(
+                weight_norm(
                     torch.nn.Conv2d(
                         in_ch,
                         out_ch,
@@ -226,7 +203,7 @@ class DiscriminatorP(torch.nn.Module):
             ]
         )
 
-        self.conv_post = norm_f(torch.nn.Conv2d(1024, 1, (3, 1), 1, padding=(1, 0)))
+        self.conv_post = weight_norm(torch.nn.Conv2d(1024, 1, (3, 1), 1, padding=(1, 0)))
         self.lrelu = torch.nn.LeakyReLU(LRELU_SLOPE, inplace=True)
 
     def forward(self, x):
@@ -247,16 +224,15 @@ class DiscriminatorP(torch.nn.Module):
 
 
 class DiscriminatorR(torch.nn.Module):
-    def __init__(self, resolution, use_spectral_norm=False):
+    def __init__(self, resolution):
         super().__init__()
 
         self.resolution = resolution
         self.lrelu_slope = 0.1
-        norm_f = spectral_norm if use_spectral_norm else weight_norm
 
         self.convs = torch.nn.ModuleList(
             [
-                norm_f(
+                weight_norm(
                     torch.nn.Conv2d(
                         1,
                         32,
@@ -264,7 +240,7 @@ class DiscriminatorR(torch.nn.Module):
                         padding=(1, 4),
                     )
                 ),
-                norm_f(
+                weight_norm(
                     torch.nn.Conv2d(
                         32,
                         32,
@@ -273,7 +249,7 @@ class DiscriminatorR(torch.nn.Module):
                         padding=(1, 4),
                     )
                 ),
-                norm_f(
+                weight_norm(
                     torch.nn.Conv2d(
                         32,
                         32,
@@ -282,7 +258,7 @@ class DiscriminatorR(torch.nn.Module):
                         padding=(1, 4),
                     )
                 ),
-                norm_f(
+                weight_norm(
                     torch.nn.Conv2d(
                         32,
                         32,
@@ -291,7 +267,7 @@ class DiscriminatorR(torch.nn.Module):
                         padding=(1, 4),
                     )
                 ),
-                norm_f(
+                weight_norm(
                     torch.nn.Conv2d(
                         32,
                         32,
@@ -301,7 +277,7 @@ class DiscriminatorR(torch.nn.Module):
                 ),
             ]
         )
-        self.conv_post = norm_f(torch.nn.Conv2d(32, 1, (3, 3), padding=(1, 1)))
+        self.conv_post = weight_norm(torch.nn.Conv2d(32, 1, (3, 3), padding=(1, 1)))
 
     def forward(self, x):
         fmap = []

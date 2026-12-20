@@ -38,7 +38,8 @@ class FullMSDTests(unittest.TestCase):
             self.assertEqual([c.stride[0] for c in branch.convs], [1, 2, 2, 4, 4, 1, 1])
             self.assertEqual([c.groups for c in branch.convs], [1, 4, 16, 16, 16, 16, 1])
             for conv in [*branch.convs, branch.conv_post]:
-                self.assertEqual(hasattr(conv.parametrizations.weight, "original"), i == 0)
+                self.assertTrue(hasattr(conv.parametrizations.weight, "original0"))
+                self.assertFalse(hasattr(conv.parametrizations.weight, "original"))
             self.assertEqual(len(real_maps[i]), 8)
             self.assertEqual(len(fake_maps[i]), 8)
         self.assertEqual([s.size(1) for s in fake_scores[:3]], [32, 17, 9])
@@ -67,7 +68,6 @@ class FullMSDTests(unittest.TestCase):
                         info = discriminator_checkpoint_info(path)
                         self.assertEqual(info.version, version)
                         self.assertEqual(info.full_msd, full)
-                        self.assertEqual(info.scale_spectral_norm, full)
 
     def test_incompatible_checkpoint(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -646,10 +646,8 @@ def build_optimizer_param_groups(model, weight_decay=DEFAULT_WEIGHT_DECAY):
             or name.endswith(
                 (
                     ".bias",
-                    ".parametrizations.weight.original",
                     ".original1",
                     ".weight_v",
-                    ".weight_orig",
                 )
             )
         ):
@@ -666,7 +664,6 @@ def build_optimizer_param_groups(model, weight_decay=DEFAULT_WEIGHT_DECAY):
 class DiscriminatorInfo(NamedTuple):
     version: str
     full_msd: bool
-    scale_spectral_norm: bool
 
 
 def discriminator_checkpoint_info(checkpoint_path):
@@ -683,14 +680,6 @@ def discriminator_checkpoint_info(checkpoint_path):
 
     # Only the full MSD has a seventh convolution in the first scale.
     full_msd = any(key.startswith("discriminators.0.convs.6.") for key in state)
-    scale_spectral_norm = any(
-        key.startswith("discriminators.0.")
-        and key.endswith((
-            ".parametrizations.weight.original", ".weight_orig", "._u", "._v",
-            ".weight_u", ".weight_v_sn",
-        ))
-        for key in state
-    )
     indices = {
         key.split(".")[1]
         for key in state
@@ -709,7 +698,7 @@ def discriminator_checkpoint_info(checkpoint_path):
         version = "v3" if has_stft else "v2"
     else:
         return None
-    return DiscriminatorInfo(version, full_msd, scale_spectral_norm)
+    return DiscriminatorInfo(version, full_msd)
 
 
 def resolve_discriminator_checkpoint(args, last_d, rank):
@@ -1296,7 +1285,7 @@ class Trainer:
         from rvc.algorithm.synthesizers import Synthesizer
 
         config, args = self.config, self.args
-        disc_info = resolve_discriminator_checkpoint(args, last_d, self.rank)
+        resolve_discriminator_checkpoint(args, last_d, self.rank)
         if last_g:
             ckpt = torch.load(last_g, map_location="cpu", weights_only=True)
             spk_dim = ckpt["model"]["emb_g.weight"].shape[0]
@@ -1336,19 +1325,9 @@ class Trainer:
             )
             config.model.spk_embed_dim = spk_dim
         net_g = net_g.to(self.device)
-        # Use weight_norm on compact DiscriminatorS for fresh runs: PyTorch's flat
-        # spectral_norm divides all 256 independent groups in convs.1..4 by one
-        # global singular value, causing winner-take-all DC-channel collapse.
-        # Still detect spectral_norm when resuming checkpoints that used it.
-        scale_spectral_norm = (
-            config.model.use_spectral_norm
-            or (disc_info is not None and disc_info.scale_spectral_norm)
-        )
         net_d = MultiPeriodDiscriminator(
-            config.model.use_spectral_norm,
             checkpointing=args.checkpointing,
             version=args.disc_version,
-            scale_spectral_norm=scale_spectral_norm,
             full_msd=args.full_msd,
         ).to(self.device)
         if args.torch_compile != "off":
@@ -2029,24 +2008,14 @@ class Trainer:
 
     @staticmethod
     def _effective_conv_weight_2d(conv):
-        """Read a conv layer's effective weight reshaped to 2D without mutating spectral_norm state."""
+        """Read a conv layer's effective weight reshaped to 2D."""
         plist = getattr(getattr(conv, "parametrizations", None), "weight", None)
-        if plist is not None:
-            if hasattr(plist, "original0") and hasattr(plist, "original1"):
-                g = plist.original0.detach().float()
-                v = plist.original1.detach().float()
-                v_flat = v.reshape(v.shape[0], -1)
-                v_norm = torch.linalg.vector_norm(v_flat, dim=1, keepdim=True).clamp(min=1e-12)
-                return v_flat * (g.reshape(v.shape[0], 1) / v_norm)
-            if hasattr(plist, "original"):
-                orig = plist.original.detach().float()
-                orig_2d = orig.reshape(orig.shape[0], -1)
-                if len(plist) > 0 and hasattr(plist[0], "_u") and hasattr(plist[0], "_v"):
-                    u = plist[0]._u.detach().float()
-                    v = plist[0]._v.detach().float()
-                    sigma = torch.dot(u, torch.mv(orig_2d, v)).abs().clamp(min=1e-12)
-                    return orig_2d / sigma
-                return orig_2d
+        if plist is not None and hasattr(plist, "original0") and hasattr(plist, "original1"):
+            g = plist.original0.detach().float()
+            v = plist.original1.detach().float()
+            v_flat = v.reshape(v.shape[0], -1)
+            v_norm = torch.linalg.vector_norm(v_flat, dim=1, keepdim=True).clamp(min=1e-12)
+            return v_flat * (g.reshape(v.shape[0], 1) / v_norm)
         w = conv.weight.detach().float()
         return w.reshape(w.shape[0], -1)
 
