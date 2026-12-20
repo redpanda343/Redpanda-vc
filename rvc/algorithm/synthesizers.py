@@ -1,5 +1,7 @@
-import torch
+import math
 from typing import Optional
+
+import torch
 from torch.nn.utils import parametrize
 from rvc.algorithm.generators.hifigan_nsf import HiFiGANNSFGenerator
 from rvc.algorithm.generators.hifigan import HiFiGANGenerator
@@ -66,6 +68,13 @@ class Synthesizer(torch.nn.Module):
     ):
         super().__init__()
         self.segment_size = segment_size
+        self.hop_length = math.prod(upsample_rates)
+        # One-second HiFi-GAN training targets get 100 ms of context on each side.
+        self.context_frames = (
+            segment_size // 10
+            if vocoder == "HiFi-GAN" and segment_size * self.hop_length == sr
+            else 0
+        )
         self.use_f0 = use_f0
         self.randomized = randomized
         self.text_dropout = p_dropout
@@ -156,11 +165,34 @@ class Synthesizer(torch.nn.Module):
         return self
 
     def _decode_segment(self, z, lengths, pitchf, g):
-        z_slice, ids = rand_slice_segments(z, lengths, self.segment_size)
+        context = self.context_frames
+        if context:
+            # Sample a full window where possible. For shorter clips, center the
+            # target and reflect missing context at each clip's own boundaries.
+            extra = lengths - self.segment_size
+            choices = (extra - 2 * context).clamp_min(0) + 1
+            draw = torch.rand(z.size(0)).to(z.device, non_blocking=True)
+            ids = (draw * choices).long() + (extra // 2).clamp(0, context)
+            offsets = torch.arange(-context, self.segment_size + context, device=z.device)
+            index = (ids[:, None] + offsets).abs()
+            index = torch.minimum(index, 2 * (lengths[:, None] - 1) - index)
+            z_slice = z.gather(2, index[:, None, :].expand(-1, z.size(1), -1))
+            if self.use_f0:
+                pitchf = pitchf.gather(1, index)
+        else:
+            z_slice, ids = rand_slice_segments(z, lengths, self.segment_size)
+            if self.use_f0:
+                pitchf = slice_segments(pitchf, ids, self.segment_size, 2)
+
         if self.use_f0:
-            pitchf = slice_segments(pitchf, ids, self.segment_size, 2)
-            return self.dec(z_slice, pitchf, g=g), ids
-        return self.dec(z_slice, g=g), ids
+            audio = self.dec(z_slice, pitchf, g=g)
+        else:
+            audio = self.dec(z_slice, g=g)
+        if context:
+            # ids always points to the central target for waveform and mel losses.
+            trim = context * self.hop_length
+            audio = audio[..., trim:-trim].contiguous()
+        return audio, ids
 
     @torch.no_grad()
     def discriminator_audio(self, phone, phone_lengths, pitch, pitchf, spec, lengths, sid):
