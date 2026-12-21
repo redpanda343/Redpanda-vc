@@ -636,16 +636,42 @@ def ddp_reduce_dtype(args, device_ids, capabilities=None):
     return torch.float32
 
 
-def build_optimizer_param_groups(model, weight_decay=DEFAULT_WEIGHT_DECAY):
-    """Keep the old checkpoint layout but apply RVC's AdamW decay to all parameters."""
+SPEAKER_COND_BOOST_MAX = 10.0
+SPEAKER_COND_BOOST_STEPS = 10000
+SPEAKER_EMB_BOOST_MIN = 3.0
+
+
+def speaker_cond_lr_multiplier(step, role):
+    """Cosine-decay LR boost for multi-speaker emb_g and conditioning projections."""
+    if role not in ("cond", "emb"):
+        return 1.0
+    floor = SPEAKER_EMB_BOOST_MIN if role == "emb" else 1.0
+    progress = min(1.0, max(0, int(step)) / SPEAKER_COND_BOOST_STEPS)
+    return floor + (SPEAKER_COND_BOOST_MAX - floor) * 0.5 * (
+        1.0 + math.cos(math.pi * progress)
+    )
+
+
+def build_optimizer_param_groups(
+    model, weight_decay=DEFAULT_WEIGHT_DECAY, split_speaker_cond=False
+):
+    """Keep the old checkpoint layout, optionally splitting multi-speaker emb_g and cond layers."""
     embedding_ids = {
         id(module.weight)
         for module in model.modules()
         if isinstance(module, torch.nn.Embedding)
     }
-    kernels, other = [], []
+    kernels, other, cond_params, emb_params = [], [], [], []
     for name, param in model.named_parameters():
         if not param.requires_grad:
+            continue
+        if split_speaker_cond and name == "emb_g.weight":
+            emb_params.append(param)
+            continue
+        if split_speaker_cond and (
+            name.startswith("dec.cond.") or ".cond_layer." in name
+        ):
+            cond_params.append(param)
             continue
         if (
             id(param) in embedding_ids
@@ -661,11 +687,18 @@ def build_optimizer_param_groups(model, weight_decay=DEFAULT_WEIGHT_DECAY):
             other.append(param)
         else:
             kernels.append(param)
-    return [
+    groups = [
         {"params": params, "weight_decay": weight_decay}
         for params in (kernels, other)
         if params
     ]
+    if cond_params:
+        groups.append(
+            {"params": cond_params, "weight_decay": weight_decay, "lr_role": "cond"}
+        )
+    if emb_params:
+        groups.append({"params": emb_params, "weight_decay": 0.0, "lr_role": "emb"})
+    return groups
 
 
 def jitter_discriminator_pair(
@@ -1544,7 +1577,9 @@ class Trainer:
         d_ratio = args.d_lr_ratio if args.d_lr_ratio is not None else d_lr_coeff
         adam_eps = float(config.train.eps)
         self.optim_g = optimizer(
-            build_optimizer_param_groups(net_g),
+            build_optimizer_param_groups(
+                net_g, split_speaker_cond=config.model.spk_embed_dim > 1
+            ),
             base_lr * g_lr_coeff,
             betas=config.train.betas,
             eps=adam_eps,
@@ -1888,7 +1923,8 @@ class Trainer:
         factor *= self.warmup_ramp(step)
         for optimizer in (self.optim_g, self.optim_d):
             for group in optimizer.param_groups:
-                group["lr"] = group["initial_lr"] * factor
+                boost = speaker_cond_lr_multiplier(step, group.get("lr_role"))
+                group["lr"] = group["initial_lr"] * factor * boost
 
     def _grads_finite(self, norm):
         if not isinstance(norm, torch.Tensor):

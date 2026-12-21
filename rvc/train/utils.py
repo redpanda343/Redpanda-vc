@@ -31,8 +31,57 @@ def replace_keys_in_dict(d, old_key_part, new_key_part):
     return updated_dict
 
 
+def _legacy_two_group_params(model):
+    """Return parameters in the historical (kernels, other) 2-group checkpoint order."""
+    embedding_ids = {
+        id(module.weight)
+        for module in model.modules()
+        if isinstance(module, torch.nn.Embedding)
+    }
+    kernels, other = [], []
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        if (
+            id(param) in embedding_ids
+            or param.ndim <= 1
+            or name.endswith((".bias", ".original1", ".weight_v"))
+        ):
+            other.append(param)
+        else:
+            kernels.append(param)
+    return [params for params in (kernels, other) if params]
+
+
+def _migrate_optimizer_groups(saved_groups, current_groups, old_state, param_to_old_id, overrides):
+    """Re-index saved per-parameter Adam states into current_groups preserving group settings."""
+    new_groups = []
+    new_state = {}
+    next_id = 0
+    template = saved_groups[0]
+    for current_group in current_groups:
+        group_ids = []
+        for param in current_group["params"]:
+            old_id = param_to_old_id[id(param)]
+            group_ids.append(next_id)
+            if old_id in old_state:
+                new_state[next_id] = old_state[old_id]
+            next_id += 1
+        merged = dict(template, **overrides)
+        merged["weight_decay"] = current_group.get(
+            "weight_decay", merged.get("weight_decay", 0.0)
+        )
+        if "lr_role" in current_group:
+            merged["lr_role"] = current_group["lr_role"]
+        else:
+            merged.pop("lr_role", None)
+        merged["params"] = group_ids
+        new_groups.append(merged)
+    return {"state": new_state, "param_groups": new_groups}
+
+
 def _adapt_optimizer_state(optimizer_state, optimizer, model, reset_state=False):
-    """Prepare saved optimizer state, migrating legacy 1-group checkpoints into multi-group optimizers."""
+    """Prepare saved optimizer state, migrating legacy 1- or 2-group checkpoints cleanly."""
     overrides = {
         key: optimizer.defaults[key]
         for key in ("fused", "foreach")
@@ -45,11 +94,16 @@ def _adapt_optimizer_state(optimizer_state, optimizer, model, reset_state=False)
     if len(saved_groups) == len(current_groups) and [
         len(group["params"]) for group in saved_groups
     ] == [len(group["params"]) for group in current_groups]:
-        adapted_groups = [dict(group, **overrides) for group in saved_groups]
+        adapted_groups = []
+        for saved_group, current_group in zip(saved_groups, current_groups):
+            merged = dict(saved_group, **overrides)
+            if "lr_role" in current_group:
+                merged["lr_role"] = current_group["lr_role"]
+            adapted_groups.append(merged)
         return dict(optimizer_state, state=old_state, param_groups=adapted_groups)
 
     if len(saved_groups) == 1 and len(current_groups) > 1:
-        all_params = list(model.parameters())
+        all_params = [param for param in model.parameters() if param.requires_grad]
         saved_ids = saved_groups[0]["params"]
         if len(saved_ids) == len(all_params):
             param_to_old_id = {
@@ -60,24 +114,28 @@ def _adapt_optimizer_state(optimizer_state, optimizer, model, reset_state=False)
                 for group in current_groups
                 for param in group["params"]
             ):
-                new_groups = []
-                new_state = {}
-                next_id = 0
-                for current_group in current_groups:
-                    group_ids = []
-                    for param in current_group["params"]:
-                        old_id = param_to_old_id[id(param)]
-                        group_ids.append(next_id)
-                        if old_id in old_state:
-                            new_state[next_id] = old_state[old_id]
-                        next_id += 1
-                    merged = dict(saved_groups[0], **overrides)
-                    merged["weight_decay"] = current_group.get(
-                        "weight_decay", merged.get("weight_decay", 0.0)
-                    )
-                    merged["params"] = group_ids
-                    new_groups.append(merged)
-                return {"state": new_state, "param_groups": new_groups}
+                return _migrate_optimizer_groups(
+                    saved_groups, current_groups, old_state, param_to_old_id, overrides
+                )
+
+    if len(saved_groups) == 2 and len(current_groups) > 2:
+        legacy_groups = _legacy_two_group_params(model)
+        if len(legacy_groups) == 2 and [len(g) for g in legacy_groups] == [
+            len(g["params"]) for g in saved_groups
+        ]:
+            param_to_old_id = {
+                id(param): old_id
+                for legacy_params, saved_group in zip(legacy_groups, saved_groups)
+                for param, old_id in zip(legacy_params, saved_group["params"])
+            }
+            if all(
+                id(param) in param_to_old_id
+                for group in current_groups
+                for param in group["params"]
+            ):
+                return _migrate_optimizer_groups(
+                    saved_groups, current_groups, old_state, param_to_old_id, overrides
+                )
 
     return dict(
         optimizer_state,

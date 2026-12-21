@@ -4,13 +4,37 @@ from pathlib import Path
 
 import torch
 
-from rvc.train.train import Trainer
+from rvc.train.train import (
+    SPEAKER_COND_BOOST_MAX,
+    SPEAKER_COND_BOOST_STEPS,
+    SPEAKER_EMB_BOOST_MIN,
+    Trainer,
+    build_optimizer_param_groups,
+    speaker_cond_lr_multiplier,
+)
+from rvc.train.utils import load_checkpoint, save_checkpoint
+
+
+class _DummyCondBlock(torch.nn.Module):
+    def __init__(self, gin_channels: int):
+        super().__init__()
+        self.cond_layer = torch.nn.Conv1d(gin_channels, 8, 1)
+        self.proj = torch.nn.Conv1d(4, 4, 1)
+
+
+class _DummyDecoder(torch.nn.Module):
+    def __init__(self, gin_channels: int):
+        super().__init__()
+        self.cond = torch.nn.Conv1d(gin_channels, 8, 1)
+        self.out = torch.nn.Linear(4, 4)
 
 
 class _DummyGenerator(torch.nn.Module):
     def __init__(self, speakers: int, gin_channels: int):
         super().__init__()
         self.proj = torch.nn.Linear(4, 4)
+        self.dec = _DummyDecoder(gin_channels)
+        self.flow = _DummyCondBlock(gin_channels)
         self.emb_g = torch.nn.Embedding(speakers, gin_channels)
 
 
@@ -52,6 +76,92 @@ class PretrainedSpeakerEmbeddingTests(unittest.TestCase):
             torch.save({"model": pretrained.state_dict()}, path)
             with self.assertRaises(SystemExit):
                 trainer.load_pretrained(target, str(path), "G", match_speakers=True)
+
+    def test_speaker_cond_lr_multiplier_schedule(self):
+        self.assertEqual(speaker_cond_lr_multiplier(0, None), 1.0)
+        self.assertAlmostEqual(speaker_cond_lr_multiplier(0, "cond"), SPEAKER_COND_BOOST_MAX)
+        self.assertAlmostEqual(speaker_cond_lr_multiplier(0, "emb"), SPEAKER_COND_BOOST_MAX)
+        mid = SPEAKER_COND_BOOST_STEPS // 2
+        self.assertAlmostEqual(
+            speaker_cond_lr_multiplier(mid, "cond"),
+            0.5 * (SPEAKER_COND_BOOST_MAX + 1.0),
+        )
+        self.assertAlmostEqual(
+            speaker_cond_lr_multiplier(mid, "emb"),
+            0.5 * (SPEAKER_COND_BOOST_MAX + SPEAKER_EMB_BOOST_MIN),
+        )
+        self.assertAlmostEqual(speaker_cond_lr_multiplier(SPEAKER_COND_BOOST_STEPS, "cond"), 1.0)
+        self.assertAlmostEqual(
+            speaker_cond_lr_multiplier(SPEAKER_COND_BOOST_STEPS, "emb"),
+            SPEAKER_EMB_BOOST_MIN,
+        )
+        self.assertAlmostEqual(
+            speaker_cond_lr_multiplier(SPEAKER_COND_BOOST_STEPS * 5, "cond"), 1.0
+        )
+        self.assertAlmostEqual(
+            speaker_cond_lr_multiplier(SPEAKER_COND_BOOST_STEPS * 5, "emb"),
+            SPEAKER_EMB_BOOST_MIN,
+        )
+
+    def test_split_speaker_cond_groups_and_legacy_2_to_4_migration_roundtrip(self):
+        torch.manual_seed(0)
+        model = _DummyGenerator(16, 8)
+        legacy_groups = build_optimizer_param_groups(model, split_speaker_cond=False)
+        self.assertEqual(len(legacy_groups), 2)
+        self.assertTrue(all("lr_role" not in g for g in legacy_groups))
+
+        # Take one real step with the legacy 2-group optimizer so every parameter has AdamW state.
+        legacy_opt = torch.optim.AdamW(legacy_groups, lr=1e-4)
+        loss = (
+            model.proj.weight.sum()
+            + model.proj.bias.sum()
+            + model.dec.cond.weight.sum()
+            + model.dec.cond.bias.sum()
+            + model.dec.out.weight.sum()
+            + model.dec.out.bias.sum()
+            + model.flow.cond_layer.weight.sum()
+            + model.flow.cond_layer.bias.sum()
+            + model.flow.proj.weight.sum()
+            + model.flow.proj.bias.sum()
+            + model.emb_g.weight.sum()
+        )
+        loss.backward()
+        legacy_opt.step()
+        saved_emb_avg = legacy_opt.state[model.emb_g.weight]["exp_avg"].clone()
+        saved_cond_avg = legacy_opt.state[model.dec.cond.weight]["exp_avg"].clone()
+
+        scaler = torch.amp.GradScaler(enabled=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt_2g = str(Path(tmp) / "G_2g.pth")
+            save_checkpoint(model, legacy_opt, 1e-4, 1, ckpt_2g, scaler, extra={"step": 2000})
+
+            new_groups = build_optimizer_param_groups(model, split_speaker_cond=True)
+            self.assertEqual([g.get("lr_role") for g in new_groups], [None, None, "cond", "emb"])
+            self.assertEqual(new_groups[3]["weight_decay"], 0.0)
+            new_opt = torch.optim.AdamW(new_groups, lr=1e-4)
+
+            load_checkpoint(ckpt_2g, model, new_opt)
+            self.assertEqual(
+                [g.get("lr_role") for g in new_opt.param_groups], [None, None, "cond", "emb"]
+            )
+            self.assertEqual(new_opt.param_groups[3]["weight_decay"], 0.0)
+            self.assertTrue(torch.equal(new_opt.state[model.emb_g.weight]["exp_avg"], saved_emb_avg))
+            self.assertTrue(torch.equal(new_opt.state[model.dec.cond.weight]["exp_avg"], saved_cond_avg))
+
+            # Roundtrip save & reload of the 4-group checkpoint itself.
+            ckpt_4g = str(Path(tmp) / "G_4g.pth")
+            save_checkpoint(model, new_opt, 1e-4, 1, ckpt_4g, scaler, extra={"step": 2001})
+            reloaded_opt = torch.optim.AdamW(
+                build_optimizer_param_groups(model, split_speaker_cond=True), lr=1e-4
+            )
+            load_checkpoint(ckpt_4g, model, reloaded_opt)
+            self.assertEqual(
+                [g.get("lr_role") for g in reloaded_opt.param_groups],
+                [None, None, "cond", "emb"],
+            )
+            self.assertTrue(
+                torch.equal(reloaded_opt.state[model.emb_g.weight]["exp_avg"], saved_emb_avg)
+            )
 
 
 if __name__ == "__main__":
