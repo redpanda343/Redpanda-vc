@@ -1760,10 +1760,14 @@ class Trainer:
             if match_speakers:
                 if "emb_g.weight" not in ckpt:
                     raise KeyError("The pretrained generator has no speaker embedding.")
-                speakers = target.emb_g.weight.detach().cpu().clone()
-                rows = min(speakers.shape[0], ckpt["emb_g.weight"].shape[0])
-                speakers[:rows] = ckpt["emb_g.weight"][:rows].to(speakers.dtype)
-                ckpt["emb_g.weight"] = speakers
+                saved = ckpt["emb_g.weight"]
+                fresh = target.emb_g.weight.detach().cpu().clone()
+                if saved.ndim != 2 or saved.shape[1] != fresh.shape[1]:
+                    raise ValueError(
+                        f"Incompatible pretrained speaker embedding {tuple(saved.shape)} "
+                        f"for {tuple(fresh.shape)}."
+                    )
+                ckpt["emb_g.weight"] = fresh
             target.load_state_dict(ckpt)
             del ckpt
         except Exception as e:
