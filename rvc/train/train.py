@@ -65,6 +65,8 @@ DISC_JITTER_SHIFT = 64
 MSD0_R1_GAMMA = 4e-4
 MSD0_R1_INTERVAL = 16
 UPSAMPLE_EO_WEIGHT = 4.0
+FP16_D_INIT_SCALE = 2048.0
+FP16_G_INIT_SCALE = 512.0
 
 # experimental settings
 randomized = True
@@ -628,8 +630,6 @@ def ddp_reduce_dtype(args, device_ids, capabilities=None):
         )
     if bf16_capable:
         return torch.bfloat16
-    if nccl_ready and args.train_dtype == torch.float16:
-        return torch.float16
     return torch.float32
 
 
@@ -1465,9 +1465,14 @@ class Trainer:
             net_d.module if self.freeze_discriminator and hasattr(net_d, "module") else net_d
         )
 
-        self.scaler = torch.amp.GradScaler(
-            enabled=self.device.type == "cuda" and args.train_dtype == torch.float16
+        scaler_enabled = self.device.type == "cuda" and args.train_dtype == torch.float16
+        self.scaler_d = torch.amp.GradScaler(
+            init_scale=FP16_D_INIT_SCALE, enabled=scaler_enabled
         )
+        self.scaler_g = torch.amp.GradScaler(
+            init_scale=FP16_G_INIT_SCALE, enabled=scaler_enabled
+        )
+        self.scaler = self.scaler_g
 
     def restore(self, last_g, last_d):
         if last_g or last_d:
@@ -1477,18 +1482,22 @@ class Trainer:
                         "resuming needs a G_*.pth and a D_*.pth checkpoint with the same suffix"
                     )
                 reset = self.args.reset_optimizer
-                _, _, _, _, scaler_dict, d_extra = load_checkpoint(
+                _, _, _, _, d_scaler_dict, d_extra = load_checkpoint(
                     last_d, self.net_d, self.optim_d, reset_state=reset
                 )
-                _, _, _, epoch, _, extra = load_checkpoint(
+                _, _, _, epoch, g_scaler_dict, extra = load_checkpoint(
                     last_g, self.net_g, self.optim_g, reset_state=reset
                 )
             except Exception as e:
                 print(f"Could not resume from the checkpoints in {self.args.experiment_dir}: {e}")
                 print("Fix or remove them, or enable cleanup to start over from the pretrained models.")
                 sys.exit(1)
-            if scaler_dict:
-                self.scaler.load_state_dict(scaler_dict)
+            if d_scaler_dict:
+                self.scaler_d.load_state_dict(d_scaler_dict)
+            if g_scaler_dict:
+                self.scaler_g.load_state_dict(g_scaler_dict)
+            elif d_scaler_dict:
+                self.scaler_g.load_state_dict(d_scaler_dict)
             step = extra.get("step")
             if d_extra.get("step") not in (None, step):
                 print(
@@ -1723,15 +1732,17 @@ class Trainer:
         before_step=None,
         before_clip=None,
         label="model",
+        scaler=None,
     ):
+        scaler = self.scaler if scaler is None else scaler
         norm = None
         clip_norm = self.args.grad_clip_norm
-        scaler_enabled = self.scaler.is_enabled()
+        scaler_enabled = scaler.is_enabled()
         check_finite = not scaler_enabled and not self.args.benchmark
 
         if scaler_enabled:
             if clip_norm > 0:
-                self.scaler.unscale_(optimizer)
+                scaler.unscale_(optimizer)
                 if log_grad_norm and before_clip is not None:
                     before_clip()
                 norm = torch.nn.utils.clip_grad_norm_(
@@ -1741,16 +1752,31 @@ class Trainer:
                     foreach=None,
                 )
             elif log_grad_norm:
-                self.scaler.unscale_(optimizer)
+                scaler.unscale_(optimizer)
                 if before_clip is not None:
                     before_clip()
                 norm = commons.grad_norm(net.parameters())
             if before_step is not None:
                 before_step()
-            self.scaler.step(optimizer)
+            scale_before = scaler.get_scale()
+            scaler.step(optimizer)
             if update_scaler:
-                self.scaler.update()
-            return norm if log_grad_norm else None, True
+                scaler.update()
+            stepped = (
+                (scaler.get_scale() >= scale_before and scale_before > 0)
+                if update_scaler
+                else True
+            )
+            if not stepped:
+                self._skipped_steps[label] += 1
+                skipped = self._skipped_steps[label]
+                if self.rank == 0 and (skipped <= 10 or skipped % 50 == 0):
+                    print(
+                        f"Skipped {label} step {self.global_step + 1} due to FP16 overflow "
+                        f"(scale {scale_before:g} -> {scaler.get_scale():g}) "
+                        f"[total skipped: {skipped}]."
+                    )
+            return norm if log_grad_norm else None, stepped
 
         if clip_norm > 0 or log_grad_norm or check_finite:
             params = [p for p in net.parameters() if p.grad is not None]
@@ -2041,15 +2067,16 @@ class Trainer:
                         if accumulating:
                             loss = loss * weights[i]
                             adv_loss = adv_loss * weights[i]
-                        self.scaler.scale(loss).backward()
+                        self.scaler_d.scale(loss).backward()
                     disc_losses.append(adv_loss.detach())
             grad_norm_d, _ = self.finish_optimizer_step(
                 self.optim_d,
                 self.net_d,
                 log_grad_norms and last_d,
-                update_scaler=not last_d,
+                update_scaler=True,
                 before_clip=_capture_disc_sub_norms if (log_grad_norms and last_d) else None,
                 label="D",
+                scaler=self.scaler_d,
             )
 
         self.optim_d.zero_grad(set_to_none=True)
@@ -2074,7 +2101,7 @@ class Trainer:
                     total, adv, fm, mel, kl = self.generator_objective(
                         generated, frame_count, weights[i]
                     )
-                    self.scaler.scale(total).backward()
+                    self.scaler_g.scale(total).backward()
                 if not self.args.benchmark:
                     values = torch.stack(
                         [t.detach() for t in (total, disc_losses[i], adv, fm, mel, kl)]
@@ -2095,6 +2122,7 @@ class Trainer:
             update_scaler=True,
             before_step=self.exporter.wait_for_staging if self.exporter else None,
             label="G",
+            scaler=self.scaler_g,
         )
         if self.ema is not None and g_stepped:
             self.ema.update()
@@ -2205,6 +2233,9 @@ class Trainer:
                 eo_val = upsample_anti_imaging_loss(self.generator())
             if eo_val is not None:
                 scalars["diag/g_ups_last_eo"] = float(eo_val.item())
+            if self.scaler_d.is_enabled():
+                scalars["diag/fp16_scale_d"] = float(self.scaler_d.get_scale())
+                scalars["diag/fp16_scale_g"] = float(self.scaler_g.get_scale())
             if self.last_batch is not None:
                 y_hat = self.last_batch[2]
                 scalars["diag/g_dc_abs"] = float(
@@ -2310,9 +2341,9 @@ class Trainer:
         if self.lr_schedule is not None:
             generator_extra["lr_schedule"] = self.lr_schedule
         paths = []
-        for prefix, net, optimizer, extra in (
-            ("D", self.net_d, self.optim_d, {"step": self.global_step}),
-            ("G", self.net_g, self.optim_g, generator_extra),
+        for prefix, net, optimizer, scaler, extra in (
+            ("D", self.net_d, self.optim_d, self.scaler_d, {"step": self.global_step}),
+            ("G", self.net_g, self.optim_g, self.scaler_g, generator_extra),
         ):
             path = os.path.join(args.experiment_dir, f"{prefix}_{suffix}.pth")
             save_checkpoint(
@@ -2321,7 +2352,7 @@ class Trainer:
                 optimizer.param_groups[0]["initial_lr"],
                 epoch,
                 f"{path}.tmp",
-                self.scaler,
+                scaler,
                 extra,
             )
             paths.append(path)

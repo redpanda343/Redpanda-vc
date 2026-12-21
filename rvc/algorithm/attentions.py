@@ -94,40 +94,51 @@ class MultiHeadAttention(torch.nn.Module):
         key = key.view(b, self.n_heads, self.k_channels, t_s).transpose(2, 3)
         value = value.view(b, self.n_heads, self.k_channels, t_s).transpose(2, 3)
 
+        orig_dtype = query.dtype
         scale = math.sqrt(self.k_channels)
-        scores = torch.matmul(query / scale, key.transpose(-2, -1))
+        with torch.amp.autocast(device_type=query.device.type, enabled=False):
+            q = query.float()
+            k = key.float()
+            v = value.float()
+            scores = torch.matmul(q / scale, k.transpose(-2, -1))
 
-        if self.window_size is not None:
-            assert t_s == t_t, "Relative attention only supports self-attention."
-            rel_keys = self._relative_embeddings(self.emb_rel_k, t_s)
-            logits = torch.matmul(query / scale, rel_keys.transpose(-2, -1))
-            scores = scores + self._relative_to_absolute(logits)
+            if self.window_size is not None:
+                assert t_s == t_t, "Relative attention only supports self-attention."
+                rel_keys = self._relative_embeddings(self.emb_rel_k.float(), t_s)
+                logits = torch.matmul(q / scale, rel_keys.transpose(-2, -1))
+                scores = scores + self._relative_to_absolute(logits)
 
-        if self.proximal_bias:
-            assert t_s == t_t, "Proximal bias only supports self-attention."
-            scores += self._attention_bias_proximal(t_s).to(scores.device, scores.dtype)
-
-        if mask is not None:
-            mask_value = -1e4
-            scores = scores.masked_fill(mask == 0, mask_value)
-            if self.block_length is not None:
-                block_mask = (
-                    torch.ones_like(scores)
-                    .triu(-self.block_length)
-                    .tril(self.block_length)
+            if self.proximal_bias:
+                assert t_s == t_t, "Proximal bias only supports self-attention."
+                scores = scores + self._attention_bias_proximal(t_s).to(
+                    scores.device, scores.dtype
                 )
-                scores = scores.masked_fill(block_mask == 0, mask_value)
 
-        # Apply softmax and dropout
-        p_attn = self.drop(torch.nn.functional.softmax(scores, dim=-1))
+            if mask is not None:
+                mask_value = -1e4
+                scores = scores.masked_fill(mask == 0, mask_value)
+                if self.block_length is not None:
+                    block_mask = (
+                        torch.ones_like(scores)
+                        .triu(-self.block_length)
+                        .tril(self.block_length)
+                    )
+                    scores = scores.masked_fill(block_mask == 0, mask_value)
 
-        # Compute attention output
-        output = torch.matmul(p_attn, value)
+            # Apply softmax and dropout
+            p_attn = self.drop(torch.nn.functional.softmax(scores, dim=-1))
 
-        if self.window_size is not None:
-            rel_values = self._relative_embeddings(self.emb_rel_v, t_s)
-            output = output + torch.matmul(self._absolute_to_relative(p_attn), rel_values)
+            # Compute attention output
+            output = torch.matmul(p_attn, v)
 
+            if self.window_size is not None:
+                rel_values = self._relative_embeddings(self.emb_rel_v.float(), t_s)
+                output = output + torch.matmul(
+                    self._absolute_to_relative(p_attn), rel_values
+                )
+
+        output = output.to(orig_dtype)
+        p_attn = p_attn.to(orig_dtype)
         return output.transpose(2, 3).contiguous().view(b, d, t_t), p_attn
 
     def _relative_embeddings(self, embeddings, length):

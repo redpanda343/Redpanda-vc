@@ -442,8 +442,8 @@ class RefineGANGenerator(nn.Module):
                 x = res(x)
 
         x = F.leaky_relu(x, self.leaky_relu_slope, inplace=True)
-        x = self.conv_post(x)
-        x = torch.tanh(x)
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            x = torch.tanh(self.conv_post(x.to(self.conv_post.weight.dtype)))
 
         return x
 

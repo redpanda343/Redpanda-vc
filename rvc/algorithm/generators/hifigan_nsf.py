@@ -162,8 +162,9 @@ class SourceModuleHnNSF(torch.nn.Module):
 
     def forward(self, x: torch.Tensor, upsample_factor: int = 1):
         sine_wavs, _, _ = self.l_sin_gen(x, upsample_factor)
-        sine_wavs = sine_wavs.to(dtype=self.l_linear.weight.dtype)
-        sine_merge = self.l_tanh(self.l_linear(sine_wavs))
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            sine_wavs = sine_wavs.to(dtype=self.l_linear.weight.dtype)
+            sine_merge = self.l_tanh(self.l_linear(sine_wavs))
         return sine_merge, None, None
 
 
@@ -320,7 +321,8 @@ class HiFiGANNSFGenerator(torch.nn.Module):
             x = xs / self.num_kernels
 
         x = torch.nn.functional.leaky_relu(x, inplace=True)
-        x = torch.tanh(self.conv_post(x))
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            x = torch.tanh(self.conv_post(x.to(self.conv_post.weight.dtype)))
 
         return x
 

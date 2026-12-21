@@ -93,9 +93,8 @@ class HiFiGANGenerator(torch.nn.Module):
             x = xs / self.num_kernels
         # in-place call
         x = torch.nn.functional.leaky_relu(x)
-        x = self.conv_post(x)
-        # in-place call
-        x = torch.tanh(x)
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            x = torch.tanh(self.conv_post(x.to(self.conv_post.weight.dtype)))
 
         return x
 
