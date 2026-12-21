@@ -1,0 +1,179 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+import torch
+
+from rvc.algorithm.discriminators import DiscriminatorS, MultiPeriodDiscriminator
+from rvc.algorithm.synthesizers import Synthesizer
+from rvc.train.train import (
+    DISC_JITTER_SHIFT,
+    MSD0_R1_INTERVAL,
+    Trainer,
+    jitter_discriminator_pair,
+    msd0_r1_penalty,
+    parse_arguments,
+    upsample_anti_imaging_loss,
+)
+from rvc.train.utils import HParams
+
+
+class MSDAntiCheatTests(unittest.TestCase):
+    def test_discriminator_s_dc_invariance(self):
+        torch.manual_seed(0)
+        x = torch.randn(2, 1, 2048) * 0.2
+        for full_msd in (False, True):
+            with self.subTest(full_msd=full_msd):
+                branch = DiscriminatorS(full_msd=full_msd).eval()
+                base_score, base_fmaps = branch(x)
+                dc = torch.tensor([[[0.07]], [[-0.09]]])
+                shifted_score, shifted_fmaps = branch(x + dc)
+                torch.testing.assert_close(shifted_score, base_score, atol=1e-5, rtol=1e-5)
+                for a, b in zip(shifted_fmaps, base_fmaps, strict=True):
+                    torch.testing.assert_close(a, b, atol=1e-5, rtol=1e-5)
+
+    def test_jitter_discriminator_pair_alignment_shape_and_rng_isolation(self):
+        torch.manual_seed(42)
+        global_before = torch.get_rng_state()
+        gen = torch.Generator(device="cpu").manual_seed(123)
+        wave = torch.arange(2 * 1 * 512, dtype=torch.float32).view(2, 1, 512)
+        y_hat = wave.clone().requires_grad_(True)
+
+        offsets = set()
+        for _ in range(32):
+            w_d, y_d = jitter_discriminator_pair(wave, y_hat, max_shift=DISC_JITTER_SHIFT, generator=gen)
+            self.assertEqual(w_d.shape, (2, 1, 512 - DISC_JITTER_SHIFT))
+            self.assertEqual(y_d.shape, w_d.shape)
+            self.assertTrue(w_d.is_contiguous())
+            self.assertTrue(y_d.is_contiguous())
+            torch.testing.assert_close(w_d, y_d)
+            offsets.add(int(w_d[0, 0, 0].item()))
+
+        self.assertGreater(len(offsets), 10)
+        self.assertTrue(all(0 <= off < DISC_JITTER_SHIFT for off in offsets))
+        torch.testing.assert_close(torch.get_rng_state(), global_before)
+
+        # Verify gradients flow back to y_hat through the cropped slice.
+        y_d.sum().backward()
+        self.assertIsNotNone(y_hat.grad)
+        self.assertEqual(int(y_hat.grad.sum().item()), 2 * (512 - DISC_JITTER_SHIFT))
+
+        # Short signals bypass jitter cleanly.
+        short = torch.randn(1, 1, 128)
+        w_s, y_s = jitter_discriminator_pair(short, short, max_shift=DISC_JITTER_SHIFT, generator=gen)
+        self.assertIs(w_s, short)
+        self.assertIs(y_s, short)
+
+    def test_msd0_r1_penalty_double_backward_and_scale_invariance(self):
+        torch.manual_seed(7)
+        for full_msd in (False, True):
+            with self.subTest(full_msd=full_msd):
+                disc = MultiPeriodDiscriminator(version="v3", full_msd=full_msd)
+                # Slightly boost weight_g so initial R1 is cleanly non-zero and measurable.
+                with torch.no_grad():
+                    for p in disc.discriminators[0].parameters():
+                        if p.ndim >= 2:
+                            p.mul_(2.0)
+
+                x_short = torch.randn(1, 1, 4096) * 0.2
+                r1_short = msd0_r1_penalty(disc, x_short)
+                self.assertIsNotNone(r1_short)
+                self.assertTrue(torch.isfinite(r1_short))
+                self.assertGreater(r1_short.item(), 0.0)
+
+                disc.zero_grad(set_to_none=True)
+                r1_short.backward()
+                d0_grads = [p.grad for p in disc.discriminators[0].parameters() if p.grad is not None]
+                self.assertGreater(len(d0_grads), 0)
+                self.assertTrue(all(torch.isfinite(g).all() for g in d0_grads))
+                self.assertGreater(sum(g.abs().sum().item() for g in d0_grads), 0.0)
+                for other in disc.discriminators[1:]:
+                    for p in other.parameters():
+                        self.assertIsNone(p.grad)
+
+                # Repeating the same clip across batch should preserve exact mean R1.
+                x_batch = x_short.repeat(2, 1, 1)
+                r1_batch = msd0_r1_penalty(disc, x_batch)
+                torch.testing.assert_close(r1_batch, r1_short, atol=1e-5, rtol=1e-4)
+
+    def test_upsample_anti_imaging_loss_behaviour(self):
+        cfg = json.loads(Path("rvc/configs/40000.json").read_text())
+        cfg["model"]["hidden_channels"] = cfg["model"]["inter_channels"] = 8
+        cfg["model"]["filter_channels"] = 16
+        cfg["model"]["upsample_initial_channel"] = 32
+        cfg["model"]["n_layers"] = 1
+
+        torch.manual_seed(0)
+        gen = Synthesizer(1025, 32, **cfg["model"], use_f0=True, sr=40000, vocoder="HiFi-GAN")
+        eo0 = upsample_anti_imaging_loss(gen)
+        self.assertIsNotNone(eo0)
+        self.assertTrue(torch.isfinite(eo0))
+        self.assertGreater(eo0.item(), 0.2)
+
+        opt = torch.optim.Adam(gen.dec.ups[-1].parameters(), lr=5e-2)
+        for _ in range(30):
+            opt.zero_grad(set_to_none=True)
+            loss = upsample_anti_imaging_loss(gen)
+            loss.backward()
+            opt.step()
+        eo_after = upsample_anti_imaging_loss(gen).item()
+        self.assertLess(eo_after, eo0.item() * 0.2)
+
+        # Non-stride-2 / odd-kernel / RefineGAN decoders return None safely.
+        gen_ref = Synthesizer(1025, 32, **cfg["model"], use_f0=True, sr=40000, vocoder="RefineGAN")
+        self.assertIsNone(upsample_anti_imaging_loss(gen_ref))
+        fake_stride4 = SimpleNamespace(
+            dec=SimpleNamespace(ups=[torch.nn.ConvTranspose1d(4, 4, 8, stride=4)])
+        )
+        self.assertIsNone(upsample_anti_imaging_loss(fake_stride4))
+
+    def test_trainer_lazy_r1_step_and_grad_accum_on_cpu(self):
+        cfg = HParams(**json.loads(Path("rvc/configs/40000.json").read_text()))
+        cfg.model.hidden_channels = cfg.model.inter_channels = 8
+        cfg.model.filter_channels = 16
+        cfg.model.upsample_initial_channel = 32
+        cfg.model.n_layers = 1
+        cfg.train.segment_size = 2400
+
+        with tempfile.TemporaryDirectory() as tmp:
+            args = parse_arguments([
+                "--model-name", "anti_cheat_test", "--sample-rate", "40000", "--gpus", "0",
+                "--total-steps", "20", "--save-every-steps", "20", "--batch-size", "1",
+                "--v3-discriminator", "--full-msd", "--grad-accum-steps", "2",
+            ])
+            args.experiment_dir = Path(tmp)
+            trainer = Trainer(0, 1, args, cfg, torch.device("cpu"))
+            trainer.build_models(None)
+            # Position right before a lazy R1 step (step 16) so R1 triggers on the update.
+            trainer.global_step = MSD0_R1_INTERVAL - 1
+
+            def make_batch(seed):
+                g = torch.Generator().manual_seed(seed)
+                frames = 40
+                phone = torch.randn(1, frames, 768, generator=g)
+                lengths = torch.tensor([frames], dtype=torch.long)
+                pitch = torch.randint(1, 200, (1, frames), generator=g)
+                pitchf = torch.full((1, frames), 180.0)
+                spec = torch.rand(1, 1025, frames, generator=g)
+                wave = torch.randn(1, 1, frames * cfg.data.hop_length, generator=g) * 0.2
+                sid = torch.tensor([0], dtype=torch.long)
+                return (phone, lengths, pitch, pitchf, spec, lengths, wave, lengths, sid)
+
+            self.assertFalse(trainer.train_micro_step(make_batch(1), 0, 2))
+            self.assertTrue(trainer.train_micro_step(make_batch(2), 1, 2))
+            self.assertEqual(trainer.global_step, MSD0_R1_INTERVAL)
+            self.assertFalse(any(trainer._skipped_steps.values()))
+            self.assertTrue(torch.isfinite(trainer.loss_sums).all())
+            self.assertIsNotNone(trainer._last_msd0_r1)
+            self.assertTrue(torch.isfinite(trainer._last_msd0_r1))
+
+            diag = Trainer._discriminator_diagnostics(trainer.discriminator())
+            self.assertIn("diag/msd0_conv_last_sv1", diag)
+            self.assertIn("diag/msd0_conv_last_eff_rank", diag)
+            self.assertIn("diag/disc_p_convs4_sv1", diag)
+
+
+if __name__ == "__main__":
+    unittest.main()

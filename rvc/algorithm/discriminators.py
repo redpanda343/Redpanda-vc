@@ -7,6 +7,11 @@ from rvc.algorithm.commons import get_padding
 from rvc.algorithm.residuals import LRELU_SLOPE
 
 
+def _remove_dc(x: torch.Tensor) -> torch.Tensor:
+    """Remove per-clip DC offset so scale discriminators cannot exploit residual mean shifts."""
+    return x - x.mean(dim=-1, keepdim=True, dtype=torch.float32).to(x.dtype)
+
+
 class MultiPeriodDiscriminator(torch.nn.Module):
     """
     Multi-period discriminator.
@@ -147,9 +152,10 @@ class DiscriminatorS(torch.nn.Module):
             for in_ch, out_ch, k, stride, groups in layers
         )
         self.conv_post = weight_norm(torch.nn.Conv1d(1024, 1, 3, 1, padding=1))
-        self.lrelu = torch.nn.LeakyReLU(LRELU_SLOPE, inplace=True)
+        self.lrelu = torch.nn.LeakyReLU(LRELU_SLOPE, inplace=False)
 
     def forward(self, x):
+        x = _remove_dc(x)
         fmap = []
         for conv in self.convs:
             x = self.lrelu(conv(x))

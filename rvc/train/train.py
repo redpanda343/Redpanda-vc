@@ -61,6 +61,10 @@ DEFAULT_DDP_BUCKET_CAP_MB = 50
 DEFAULT_WARMUP_STEPS = 0
 DEFAULT_GRAD_CLIP_NORM = 0.0
 DEFAULT_WEIGHT_DECAY = 0.01
+DISC_JITTER_SHIFT = 64
+MSD0_R1_GAMMA = 4e-4
+MSD0_R1_INTERVAL = 16
+UPSAMPLE_EO_WEIGHT = 4.0
 
 # experimental settings
 randomized = True
@@ -661,6 +665,57 @@ def build_optimizer_param_groups(model, weight_decay=DEFAULT_WEIGHT_DECAY):
     ]
 
 
+def jitter_discriminator_pair(
+    wave, y_hat, max_shift=DISC_JITTER_SHIFT, generator=None
+):
+    """Crop (wave, y_hat) at a shared random offset in [0, max_shift) with static length T - max_shift."""
+    length = min(wave.size(-1), y_hat.size(-1))
+    if max_shift <= 0 or length <= max_shift * 2:
+        return wave, y_hat
+    offset = int(torch.randint(0, max_shift, (), generator=generator).item())
+    out_len = length - max_shift
+    return (
+        wave[..., offset : offset + out_len].contiguous(),
+        y_hat[..., offset : offset + out_len].contiguous(),
+    )
+
+
+def msd0_r1_penalty(disc, real_audio):
+    """Compute length- and batch-invariant R1 gradient penalty on the full-rate scale branch (MSD-0)."""
+    subs = getattr(disc, "discriminators", None)
+    if not subs:
+        return None
+    d0 = subs[0]
+    if d0.__class__.__name__ != "DiscriminatorS":
+        return None
+    with torch.amp.autocast(device_type=real_audio.device.type, enabled=False):
+        x_in = real_audio.detach().float().requires_grad_(True)
+        score, _ = d0(x_in)
+        grad_x = torch.autograd.grad(
+            outputs=score.float().sum(),
+            inputs=x_in,
+            create_graph=True,
+            only_inputs=True,
+        )[0]
+        return grad_x.pow(2).mean()
+
+
+def upsample_anti_imaging_loss(generator):
+    """Penalize even/odd tap imbalance on a stride-2 final ConvTranspose1d upsampler."""
+    dec = getattr(generator, "dec", None)
+    ups = getattr(dec, "ups", None)
+    if not ups:
+        return None
+    last_up = ups[-1]
+    if getattr(last_up, "stride", None) != (2,):
+        return None
+    weight = last_up.weight.float()
+    if weight.ndim != 3 or weight.size(-1) % 2 != 0:
+        return None
+    diff = weight[..., 0::2].sum(dim=-1) - weight[..., 1::2].sum(dim=-1)
+    return diff.pow(2).sum() / (weight.pow(2).sum() + 1e-12)
+
+
 class DiscriminatorInfo(NamedTuple):
     version: str
     full_msd: bool
@@ -967,6 +1022,9 @@ class Trainer:
         self.epoch_step = 0
         self.logged_losses = None
         self._skipped_steps = {"D": 0, "G": 0}
+        self._disc_jitter_rng = torch.Generator(device="cpu")
+        self._disc_jitter_rng.manual_seed(int(config.train.seed) + int(rank))
+        self._last_msd0_r1 = None
 
     def _apply_lr_overrides(self):
         if self.args.learning_rate is not None:
@@ -1445,6 +1503,11 @@ class Trainer:
                 if step is not None
                 else (epoch - 1) * len(self.sampler) + start_batch
             )
+            self._disc_jitter_rng.manual_seed(
+                int(self.config.train.seed)
+                + int(self.rank)
+                + int(self.global_step) * 1009
+            )
             self.pending_rng = extra.get("rng")
             return epoch, int(start_batch), extra
 
@@ -1814,28 +1877,47 @@ class Trainer:
             return wave, y_hat
         return wave, y_hat, spec, ids_slice, z_mask, latent
 
-    def discriminator_objective(self, wave, y_hat):
+    def discriminator_objective(self, wave, y_hat, return_r1=False):
+        wave_d, y_hat_d = jitter_discriminator_pair(
+            wave, y_hat, generator=self._disc_jitter_rng
+        )
         with self.autocast():
-            real, fake, _, _ = self.net_d(wave, y_hat.detach())
-        return discriminator_loss(real, fake, return_details=False)[0]
+            real, fake, _, _ = self.net_d(wave_d, y_hat_d.detach())
+        adv_loss = discriminator_loss(real, fake, return_details=False)[0]
+        if not return_r1:
+            return adv_loss
+        r1 = msd0_r1_penalty(self.discriminator(), wave_d)
+        if r1 is not None:
+            self._last_msd0_r1 = r1.detach()
+        return adv_loss, r1
 
     def generator_objective(self, generated, frame_count, clip_weight):
         wave, y_hat, spec, ids_slice, z_mask, (_, z_p, m_p, logs_p, _, logs_q) = generated
         # Build the mel branch first to match RVC's waveform gradient accumulation order.
         loss_mel = self.mel_loss(wave, y_hat, spec, ids_slice)
+        wave_d, y_hat_d = jitter_discriminator_pair(
+            wave, y_hat, generator=self._disc_jitter_rng
+        )
         with self.autocast():
-            _, fake, fmap_r, fmap_g = self.net_d_for_generator(wave, y_hat)
+            _, fake, fmap_r, fmap_g = self.net_d_for_generator(wave_d, y_hat_d)
 
         loss_kl = kl_loss(z_p, logs_q, m_p, logs_p, z_mask, frame_count) * self.config.train.c_kl
         loss_fm = feature_loss(fmap_r, fmap_g)
         loss_gen = generator_loss(fake)[0]
+        loss_eo = upsample_anti_imaging_loss(self.generator())
+        if loss_eo is not None:
+            loss_eo = loss_eo * UPSAMPLE_EO_WEIGHT
         # KL already uses the whole update's valid frame count. The other
         # losses are per-clip means, including when buckets have different sizes.
         if clip_weight != 1.0:
             loss_mel = loss_mel * clip_weight
             loss_fm = loss_fm * clip_weight
             loss_gen = loss_gen * clip_weight
+            if loss_eo is not None:
+                loss_eo = loss_eo * clip_weight
         total = loss_gen + loss_fm + loss_mel + loss_kl
+        if loss_eo is not None:
+            total = total + loss_eo
         return total, loss_gen, loss_fm, loss_mel, loss_kl
 
     def train_step(self, batch, frame_count_cpu=None):
@@ -1920,6 +2002,7 @@ class Trainer:
 
         for discriminator_step in range(d_step_per_g_step):
             last_d = discriminator_step + 1 == d_step_per_g_step
+            apply_r1 = last_d and (self.global_step + 1) % MSD0_R1_INTERVAL == 0
             self.optim_d.zero_grad(set_to_none=True)
             disc_losses = []
             replay = (
@@ -1942,11 +2025,24 @@ class Trainer:
                     else:
                         wave, y_hat = single_output[:2]
                     with self._sync_context(self.net_d, i == len(batches) - 1):
-                        loss = self.discriminator_objective(wave, y_hat)
+                        if apply_r1:
+                            adv_loss, r1 = self.discriminator_objective(
+                                wave, y_hat, return_r1=True
+                            )
+                            loss = (
+                                adv_loss
+                                + (0.5 * MSD0_R1_GAMMA * MSD0_R1_INTERVAL) * r1
+                                if r1 is not None
+                                else adv_loss
+                            )
+                        else:
+                            adv_loss = self.discriminator_objective(wave, y_hat)
+                            loss = adv_loss
                         if accumulating:
                             loss = loss * weights[i]
+                            adv_loss = adv_loss * weights[i]
                         self.scaler.scale(loss).backward()
-                    disc_losses.append(loss.detach())
+                    disc_losses.append(adv_loss.detach())
             grad_norm_d, _ = self.finish_optimizer_step(
                 self.optim_d,
                 self.net_d,
@@ -2019,38 +2115,51 @@ class Trainer:
         w = conv.weight.detach().float()
         return w.reshape(w.shape[0], -1)
 
+    @staticmethod
+    def _conv_sv1_and_eff_rank(w_2d):
+        """Estimate top singular value and effective rank deterministically (zero RNG mutation)."""
+        row_sq = w_2d.pow(2).sum(dim=1)
+        frob2 = row_sq.sum()
+        v = w_2d[row_sq.argmax()]
+        v = v / v.norm().clamp(min=1e-12)
+        for _ in range(15):
+            u = torch.mv(w_2d, v)
+            u = u / u.norm().clamp(min=1e-12)
+            v = torch.mv(w_2d.t(), u)
+            v = v / v.norm().clamp(min=1e-12)
+        sv1 = torch.mv(w_2d, v).norm()
+        return sv1, frob2 / sv1.pow(2).clamp(min=1e-12)
+
     @classmethod
     @torch.no_grad()
     def _discriminator_diagnostics(cls, disc):
-        """Track DiscriminatorP final-layer top singular value and effective rank without touching RNG."""
+        """Track DiscriminatorP and MSD-0 final-layer top singular value and effective rank."""
+        subs = getattr(disc, "discriminators", ())
         sv1_values = []
         eff_rank_values = []
-        for sub in getattr(disc, "discriminators", ()):
+        for sub in subs:
             if sub.__class__.__name__ != "DiscriminatorP" or not getattr(sub, "convs", None):
                 continue
-            w_2d = cls._effective_conv_weight_2d(sub.convs[-1])
-            row_sq = w_2d.pow(2).sum(dim=1)
-            frob2 = row_sq.sum()
-            # Deterministic power iteration seeded from the largest-norm row (zero RNG mutation).
-            v = w_2d[row_sq.argmax()]
-            v = v / v.norm().clamp(min=1e-12)
-            for _ in range(15):
-                u = torch.mv(w_2d, v)
-                u = u / u.norm().clamp(min=1e-12)
-                v = torch.mv(w_2d.t(), u)
-                v = v / v.norm().clamp(min=1e-12)
-            sv1 = torch.mv(w_2d, v).norm()
+            sv1, eff_rank = cls._conv_sv1_and_eff_rank(
+                cls._effective_conv_weight_2d(sub.convs[-1])
+            )
             sv1_values.append(sv1)
-            eff_rank_values.append(frob2 / sv1.pow(2).clamp(min=1e-12))
-        if not sv1_values:
-            return {}
-        stats = torch.stack(
-            (torch.stack(sv1_values).max(), torch.stack(eff_rank_values).min())
-        ).cpu().tolist()
-        return {
-            "diag/disc_p_convs4_sv1": float(stats[0]),
-            "diag/disc_p_convs4_eff_rank": float(stats[1]),
-        }
+            eff_rank_values.append(eff_rank)
+        out = {}
+        if sv1_values:
+            stats = torch.stack(
+                (torch.stack(sv1_values).max(), torch.stack(eff_rank_values).min())
+            ).cpu().tolist()
+            out["diag/disc_p_convs4_sv1"] = float(stats[0])
+            out["diag/disc_p_convs4_eff_rank"] = float(stats[1])
+        if subs and subs[0].__class__.__name__ == "DiscriminatorS" and getattr(subs[0], "convs", None):
+            msd0_sv1, msd0_rank = cls._conv_sv1_and_eff_rank(
+                cls._effective_conv_weight_2d(subs[0].convs[-1])
+            )
+            msd0_stats = torch.stack((msd0_sv1, msd0_rank)).cpu().tolist()
+            out["diag/msd0_conv_last_sv1"] = float(msd0_stats[0])
+            out["diag/msd0_conv_last_eff_rank"] = float(msd0_stats[1])
+        return out
 
     def record_losses(self, losses, grad_norms, extra_grad_norms=None):
         if isinstance(losses, torch.Tensor):
@@ -2090,6 +2199,12 @@ class Trainer:
                         float(value.item()) if isinstance(value, torch.Tensor) else float(value)
                     )
             scalars.update(self._discriminator_diagnostics(self.discriminator()))
+            if self._last_msd0_r1 is not None:
+                scalars["diag/msd0_r1"] = float(self._last_msd0_r1.item())
+            with torch.no_grad():
+                eo_val = upsample_anti_imaging_loss(self.generator())
+            if eo_val is not None:
+                scalars["diag/g_ups_last_eo"] = float(eo_val.item())
             if self.last_batch is not None:
                 y_hat = self.last_batch[2]
                 scalars["diag/g_dc_abs"] = float(
