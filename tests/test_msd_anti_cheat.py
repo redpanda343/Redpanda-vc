@@ -18,6 +18,8 @@ from rvc.train.train import (
     Trainer,
     jitter_discriminator_pair,
     msd0_r1_penalty,
+    nyquist_mirror_energy,
+    nyquist_mirror_loss,
     parse_arguments,
     upsample_anti_imaging_loss,
 )
@@ -146,6 +148,69 @@ class MSDAntiCheatTests(unittest.TestCase):
         )
         self.assertIsNone(upsample_anti_imaging_loss(fake_stride4))
 
+    def test_nyquist_mirror_loss_selectivity_and_edge_cases(self):
+        torch.manual_seed(0)
+        sr = 22000
+        batch = 4
+        t = torch.arange(sr, dtype=torch.float32) / sr
+        sign = ((-1.0) ** torch.arange(sr, dtype=torch.float32)).view(1, 1, -1)
+
+        # Build clean multi-clip voice-like low-frequency signals with varying pitches/phases.
+        clips = []
+        for b in range(batch):
+            f0 = 220.0 + 95.0 * b
+            phase = 0.7 * b
+            sig = (
+                0.5 * torch.sin(2.0 * torch.pi * f0 * t + phase)
+                + 0.3 * torch.sin(2.0 * torch.pi * 2.0 * f0 * t + 2.0 * phase)
+                + 0.15 * torch.sin(2.0 * torch.pi * 3.0 * f0 * t + 3.0 * phase)
+            )
+            clips.append(sig)
+        real_lo = torch.stack(clips).unsqueeze(1)  # [B, 1, sr]
+        # Add realistic un-mirrored random-phase high-frequency air/sibilance.
+        real_hf = torch.randn_like(real_lo) * 0.05
+        real_hf = real_hf - torch.nn.functional.avg_pool1d(
+            real_hf, kernel_size=5, stride=1, padding=2
+        )
+        wave = real_lo + real_hf
+
+        # Exact match has zero excess loss.
+        self.assertEqual(nyquist_mirror_loss(wave, wave).item(), 0.0)
+
+        # Inject a 5% (-26 dB) (-1)^n mirrored component vs equal-RMS random HF air/sibilance.
+        mirror_comp = 0.05 * (real_lo * sign)
+        extra_hf = torch.randn_like(real_lo)
+        extra_hf = extra_hf - torch.nn.functional.avg_pool1d(
+            extra_hf, kernel_size=5, stride=1, padding=2
+        )
+        extra_hf = extra_hf * (mirror_comp.pow(2).mean().sqrt() / extra_hf.pow(2).mean().sqrt())
+
+        y_mirrored = (wave + mirror_comp).detach().requires_grad_(True)
+        y_air = (wave + extra_hf).detach().requires_grad_(True)
+        loss_mir = nyquist_mirror_loss(y_mirrored, wave)
+        loss_air = nyquist_mirror_loss(y_air, wave)
+
+        # Mirror loss must strongly penalize (-1)^n mirroring while barely reacting to random HF air.
+        self.assertGreater(loss_mir.item(), 1e-3)
+        self.assertGreater(loss_mir.item(), loss_air.item() * 20.0)
+
+        # Gradient points cleanly toward removing the mirrored component.
+        loss_mir.backward()
+        self.assertTrue(torch.isfinite(y_mirrored.grad).all())
+        self.assertGreater((y_mirrored.grad * mirror_comp).sum().item(), 0.0)
+
+        # Silence and short signals stay exact zero with finite gradients.
+        silence = torch.zeros(2, 1, sr, requires_grad=True)
+        loss_sil = nyquist_mirror_loss(silence, silence.detach())
+        self.assertEqual(loss_sil.item(), 0.0)
+        loss_sil.backward()
+        self.assertTrue(torch.isfinite(silence.grad).all())
+
+        short = torch.randn(2, 1, 128, requires_grad=True)
+        loss_short = nyquist_mirror_loss(short, short.detach())
+        self.assertEqual(loss_short.item(), 0.0)
+        self.assertEqual(nyquist_mirror_energy(short).item(), 0.0)
+
     def test_trainer_lazy_r1_step_and_grad_accum_on_cpu(self):
         cfg = HParams(**json.loads(Path("rvc/configs/40000.json").read_text()))
         cfg.model.hidden_channels = cfg.model.inter_channels = 8
@@ -185,6 +250,8 @@ class MSDAntiCheatTests(unittest.TestCase):
             self.assertTrue(torch.isfinite(trainer.loss_sums).all())
             self.assertIsNotNone(trainer._last_msd0_r1)
             self.assertTrue(torch.isfinite(trainer._last_msd0_r1))
+            self.assertIsNotNone(trainer._last_nyquist_mirror)
+            self.assertTrue(torch.isfinite(trainer._last_nyquist_mirror))
 
             diag = Trainer._discriminator_diagnostics(trainer.discriminator())
             self.assertIn("diag/msd0_conv_last_sv1", diag)

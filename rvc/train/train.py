@@ -65,6 +65,7 @@ DISC_JITTER_SHIFT = 64
 MSD0_R1_GAMMA = 4e-4
 MSD0_R1_INTERVAL = 16
 UPSAMPLE_EO_WEIGHT = 4.0
+NYQUIST_MIRROR_WEIGHT = 100.0
 FP16_D_INIT_SCALE = 2048.0
 FP16_G_INIT_SCALE = 512.0
 FP16_MIN_SCALE = 1.0
@@ -718,6 +719,66 @@ def upsample_anti_imaging_loss(generator):
     return diff.pow(2).sum() / (weight.pow(2).sum() + 1e-12)
 
 
+_NYQUIST_MIRROR_WINDOWS = {}
+
+
+def nyquist_mirror_energy(y, n_fft=512, hop_length=128, n_bands=4):
+    """Estimate batch-coherent (-1)^n stride-2 Nyquist-mirror energy relative to low-band power.
+
+    Uses an even hop_length so (-1)^n imaging has constant phase across STFT frames and averages
+    the conjugate-mirror cross-spectrum Y[k]*Y[N/2-k] over (batch, coarse sub-band, time).
+    Random-phase high-frequency air, breaths, and sibilants cancel out toward zero.
+    """
+    with torch.amp.autocast(device_type=y.device.type, enabled=False):
+        wav = y.float()
+        if wav.ndim == 3:
+            wav = wav.squeeze(1)
+        if wav.size(-1) < n_fft:
+            return wav.new_zeros(())
+        key = (n_fft, wav.device)
+        window = _NYQUIST_MIRROR_WINDOWS.get(key)
+        if window is None:
+            window = torch.hann_window(n_fft, device=wav.device, dtype=torch.float32)
+            _NYQUIST_MIRROR_WINDOWS[key] = window
+        spec = torch.stft(
+            wav,
+            n_fft=n_fft,
+            hop_length=hop_length,
+            window=window,
+            return_complex=True,
+        )
+        half = n_fft // 4
+        # Exact mirror pairs (k, n_fft // 2 - k), skipping DC/near-DC and exact Fs/4 midpoint.
+        bins = ((half - 4) // n_bands) * n_bands
+        if bins < n_bands:
+            return wav.new_zeros(())
+        lo = spec[:, 2 : 2 + bins, :]
+        hi = torch.flip(spec[:, n_fft // 2 - 1 - bins : n_fft // 2 - 1, :], dims=[1])
+        batch_size, _, frames = lo.shape
+        lo_g = lo.view(batch_size, n_bands, bins // n_bands, frames)
+        hi_g = hi.view(batch_size, n_bands, bins // n_bands, frames)
+        cross = (lo_g * hi_g).mean(dim=(0, 2, 3))
+        cross_sq = cross.real.pow(2) + cross.imag.pow(2)
+        lo_pow = (lo_g.real.pow(2) + lo_g.imag.pow(2)).mean(dim=(0, 2, 3))
+        mir_pow = cross_sq / (lo_pow + 1e-6)
+        return mir_pow.sum() / (lo_pow.sum() + 1e-6)
+
+
+def nyquist_mirror_loss(y_hat, wave, *, return_raw=False):
+    """Penalize only (-1)^n mirror energy in y_hat that exceeds the real batch's floor."""
+    length = min(y_hat.size(-1), wave.size(-1))
+    if length < 512:
+        zero = y_hat.new_zeros((), dtype=torch.float32)
+        return (zero, zero) if return_raw else zero
+    y_hat = y_hat[..., :length]
+    wave = wave[..., :length]
+    with torch.no_grad():
+        real_floor = nyquist_mirror_energy(wave.detach())
+    fake_mir = nyquist_mirror_energy(y_hat)
+    excess = torch.nn.functional.relu(fake_mir - real_floor)
+    return (excess, fake_mir.detach()) if return_raw else excess
+
+
 class DiscriminatorInfo(NamedTuple):
     version: str
     full_msd: bool
@@ -1027,6 +1088,7 @@ class Trainer:
         self._disc_jitter_rng = torch.Generator(device="cpu")
         self._disc_jitter_rng.manual_seed(int(config.train.seed) + int(rank))
         self._last_msd0_r1 = None
+        self._last_nyquist_mirror = None
 
     def _apply_lr_overrides(self):
         if self.args.learning_rate is not None:
@@ -1997,6 +2059,9 @@ class Trainer:
         loss_eo = upsample_anti_imaging_loss(self.generator())
         if loss_eo is not None:
             loss_eo = loss_eo * UPSAMPLE_EO_WEIGHT
+        loss_mir, mir_raw = nyquist_mirror_loss(y_hat, wave, return_raw=True)
+        self._last_nyquist_mirror = mir_raw
+        loss_mir = loss_mir * NYQUIST_MIRROR_WEIGHT
         # KL already uses the whole update's valid frame count. The other
         # losses are per-clip means, including when buckets have different sizes.
         if clip_weight != 1.0:
@@ -2005,7 +2070,8 @@ class Trainer:
             loss_gen = loss_gen * clip_weight
             if loss_eo is not None:
                 loss_eo = loss_eo * clip_weight
-        total = loss_gen + loss_fm + loss_mel + loss_kl
+            loss_mir = loss_mir * clip_weight
+        total = loss_gen + loss_fm + loss_mel + loss_kl + loss_mir
         if loss_eo is not None:
             total = total + loss_eo
         return total, loss_gen, loss_fm, loss_mel, loss_kl
@@ -2308,6 +2374,8 @@ class Trainer:
                 eo_val = upsample_anti_imaging_loss(self.generator())
             if eo_val is not None:
                 scalars["diag/g_ups_last_eo"] = float(eo_val.item())
+            if self._last_nyquist_mirror is not None:
+                scalars["diag/g_nyquist_mirror"] = float(self._last_nyquist_mirror.item())
             if self.scaler_d.is_enabled():
                 scalars["diag/fp16_scale_d"] = float(self.scaler_d.get_scale())
                 scalars["diag/fp16_scale_g"] = float(self.scaler_g.get_scale())
