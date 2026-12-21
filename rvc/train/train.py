@@ -704,35 +704,37 @@ def msd0_r1_penalty(disc, real_audio):
 
 
 def upsample_anti_imaging_loss(generator):
-    """Penalize even/odd tap imbalance on a stride-2 final ConvTranspose1d upsampler."""
+    """Penalize even/odd tap imbalance on all stride-2 even-kernel ConvTranspose1d upsamplers."""
     dec = getattr(generator, "dec", None)
     ups = getattr(dec, "ups", None)
     if not ups:
         return None
-    last_up = ups[-1]
-    if getattr(last_up, "stride", None) != (2,):
+    losses = []
+    for up in ups:
+        if getattr(up, "stride", None) != (2,):
+            continue
+        weight = up.weight.float()
+        if weight.ndim != 3 or weight.size(-1) % 2 != 0:
+            continue
+        diff = weight[..., 0::2].sum(dim=-1) - weight[..., 1::2].sum(dim=-1)
+        losses.append(diff.pow(2).sum() / (weight.pow(2).sum() + 1e-12))
+    if not losses:
         return None
-    weight = last_up.weight.float()
-    if weight.ndim != 3 or weight.size(-1) % 2 != 0:
-        return None
-    diff = weight[..., 0::2].sum(dim=-1) - weight[..., 1::2].sum(dim=-1)
-    return diff.pow(2).sum() / (weight.pow(2).sum() + 1e-12)
+    return sum(losses)
 
 
 _NYQUIST_MIRROR_WINDOWS = {}
 
 
-def _nyquist_mirror_coherence(
+def _nyquist_mirror_axes(
     y, n_fft=512, hop_length=128, *, detach_lo_and_denom=False, eps=1e-5
 ):
-    """Per-clip, per-bin squared conjugate-mirror coherence and lo-power bin weights.
+    """Per-clip, per-bin squared mirror coherence for both Fs/2 (ups.3) and Fs/4 (ups.2) axes.
 
-    Evaluated per clip over time (dim=2) and per STFT bin so multi-pitch batches never dilute
-    a clip's F0 mirror across other clips and group-delay curvature cannot cancel across bands.
-    Uses ``center=False`` to avoid reflect-padding edge cusps and an even ``hop_length`` so
-    (-1)^n imaging keeps constant phase across frames. When ``detach_lo_and_denom=True``,
-    gradients flow only into the upper mirror half (Fs/4..Fs/2) and cannot inflate the
-    denominator by adding high-frequency noise.
+    Evaluated per clip over time (dim=2) and per STFT bin using a single ``center=False`` STFT
+    with ``hop_length`` divisible by 4 so both (-1)^n (Fs/2) and cos(pi*n/2) (Fs/4) imaging
+    keep constant phase across frames. When ``detach_lo_and_denom=True``, gradients flow only
+    into the imaged mirror/sideband bins and cannot inflate the denominator with added noise.
     """
     with torch.amp.autocast(device_type=y.device.type, enabled=False):
         wav = y.float()
@@ -756,37 +758,58 @@ def _nyquist_mirror_coherence(
             return_complex=True,
         )
         half = n_fft // 4
-        if half <= 4:
+        quarter = n_fft // 8
+        if quarter <= 4:
             return None
-        # Exact mirror pairs (k, n_fft // 2 - k), skipping DC/near-DC and the Fs/4 midpoint.
-        lo = spec[:, 2 : half - 2, :]
-        hi = torch.flip(spec[:, half + 3 : n_fft // 2 - 1, :], dims=[1])
-        lo_use = lo.detach() if detach_lo_and_denom else lo
-        cross = (lo_use * hi).mean(dim=2)
-        cross_sq = cross.real.pow(2) + cross.imag.pow(2)
-        lo_pow = (lo_use.real.pow(2) + lo_use.imag.pow(2)).mean(dim=2)
-        hi_for_pow = hi.detach() if detach_lo_and_denom else hi
-        hi_pow = (hi_for_pow.real.pow(2) + hi_for_pow.imag.pow(2)).mean(dim=2)
-        coh2 = cross_sq / ((lo_pow + eps) * (hi_pow + eps * lo_pow + eps))
-        # Blend 75% per-clip low-band power weighting (focusing on each clip's active F0 and
-        # harmonics near Nyquist) with 25% uniform weighting across Fs/4..Fs/2.
-        lo_pow_d = lo_pow.detach()
-        w_lo = lo_pow_d / (lo_pow_d.sum(dim=1, keepdim=True) + eps)
-        weights = 0.75 * w_lo + (0.25 / coh2.size(1))
-        return coh2, weights
+
+        def pair_coh(lo, hi, *, conj_lo=False):
+            lo_use = lo.detach() if detach_lo_and_denom else lo
+            prod = (lo_use.conj() * hi) if conj_lo else (lo_use * hi)
+            cross = prod.mean(dim=2)
+            cross_sq = cross.real.pow(2) + cross.imag.pow(2)
+            lo_pow = (lo_use.real.pow(2) + lo_use.imag.pow(2)).mean(dim=2)
+            hi_for_pow = hi.detach() if detach_lo_and_denom else hi
+            hi_pow = (hi_for_pow.real.pow(2) + hi_for_pow.imag.pow(2)).mean(dim=2)
+            coh2 = cross_sq / ((lo_pow + eps) * (hi_pow + eps * lo_pow + eps))
+            # Blend 75% per-clip low-band power weighting (focusing on active F0 and harmonics)
+            # with 25% uniform weighting across the full mirror band.
+            lo_pow_d = lo_pow.detach()
+            w_lo = lo_pow_d / (lo_pow_d.sum(dim=1, keepdim=True) + eps)
+            weights = 0.75 * w_lo + (0.25 / coh2.size(1))
+            return coh2, weights
+
+        # Axis 1: Fs/2 - f (final stride-2 upsampler, k + (N/2 - k) = N/2).
+        ax_u3 = pair_coh(
+            spec[:, 2 : half - 2, :],
+            torch.flip(spec[:, half + 3 : n_fft // 2 - 1, :], dims=[1]),
+            conj_lo=False,
+        )
+        # Axes 2 & 3: Fs/4 - f and Fs/4 + f (penultimate stride-2 upsampler, carrier at N/4).
+        lo2 = spec[:, 2 : quarter - 2, :]
+        ax_u2_lo = pair_coh(
+            lo2,
+            torch.flip(spec[:, quarter + 3 : half - 1, :], dims=[1]),
+            conj_lo=False,
+        )
+        ax_u2_hi = pair_coh(
+            lo2,
+            spec[:, half + 2 : half + quarter - 2, :],
+            conj_lo=True,
+        )
+        return ax_u3, ax_u2_lo, ax_u2_hi
 
 
 def nyquist_mirror_energy(y, n_fft=512, hop_length=128):
-    """Mean per-clip weighted squared (-1)^n Nyquist-mirror coherence across (Fs/4..Fs/2)."""
-    result = _nyquist_mirror_coherence(y, n_fft=n_fft, hop_length=hop_length)
-    if result is None:
+    """Mean per-clip weighted squared mirror coherence across Fs/2 and Fs/4 axes."""
+    axes = _nyquist_mirror_axes(y, n_fft=n_fft, hop_length=hop_length)
+    if axes is None:
         return y.new_zeros((), dtype=torch.float32)
-    coh2, weights = result
-    return (coh2 * weights).sum(dim=1).mean()
+    m_u3, m_u2_lo, m_u2_hi = [(c * w).sum(dim=1).mean() for c, w in axes]
+    return 0.5 * m_u3 + 0.25 * (m_u2_lo + m_u2_hi)
 
 
 def nyquist_mirror_loss(y_hat, wave, *, return_raw=False):
-    """Penalize per-clip, per-bin (-1)^n mirror coherence above the real batch's null floor."""
+    """Penalize per-clip Fs/2 and Fs/4 mirror coherence in y_hat above the real batch's floor."""
     length = min(y_hat.size(-1), wave.size(-1))
     if length < 512:
         zero = y_hat.new_zeros((), dtype=torch.float32)
@@ -794,16 +817,22 @@ def nyquist_mirror_loss(y_hat, wave, *, return_raw=False):
     y_hat = y_hat[..., :length]
     wave = wave[..., :length]
     with torch.no_grad():
-        real_result = _nyquist_mirror_coherence(wave.detach())
-        if real_result is None:
+        real_axes = _nyquist_mirror_axes(wave.detach())
+        if real_axes is None:
             zero = y_hat.new_zeros((), dtype=torch.float32)
             return (zero, zero) if return_raw else zero
-        real_coh, real_w = real_result
-        real_batch_floor = (real_coh * real_w).sum(dim=1).mean()
-        real_floor = torch.maximum(real_coh, real_batch_floor * 2.0)
-    fake_coh, fake_w = _nyquist_mirror_coherence(y_hat, detach_lo_and_denom=True)
-    excess = (torch.nn.functional.relu(fake_coh - real_floor) * fake_w).sum(dim=1).mean()
-    raw = (fake_coh.detach() * fake_w).sum(dim=1).mean()
+        floors = [
+            torch.maximum(rc, (rc * rw).sum(dim=1).mean() * 2.0)
+            for rc, rw in real_axes
+        ]
+    fake_axes = _nyquist_mirror_axes(y_hat, detach_lo_and_denom=True)
+    ex_u3, ex_u2_lo, ex_u2_hi = [
+        (torch.nn.functional.relu(fc - fl) * fw).sum(dim=1).mean()
+        for (fc, fw), fl in zip(fake_axes, floors)
+    ]
+    excess = ex_u3 + 0.5 * (ex_u2_lo + ex_u2_hi)
+    r_u3, r_u2_lo, r_u2_hi = [(fc.detach() * fw).sum(dim=1).mean() for fc, fw in fake_axes]
+    raw = 0.5 * r_u3 + 0.25 * (r_u2_lo + r_u2_hi)
     return (excess, raw) if return_raw else excess
 
 

@@ -131,7 +131,11 @@ class MSDAntiCheatTests(unittest.TestCase):
         self.assertTrue(torch.isfinite(eo0))
         self.assertGreater(eo0.item(), 0.2)
 
-        opt = torch.optim.Adam(gen.dec.ups[-1].parameters(), lr=5e-2)
+        stride2_params = [
+            p for up in gen.dec.ups if getattr(up, "stride", None) == (2,) for p in up.parameters()
+        ]
+        self.assertGreater(len(stride2_params), len(list(gen.dec.ups[-1].parameters())))
+        opt = torch.optim.Adam(stride2_params, lr=5e-2)
         for _ in range(30):
             opt.zero_grad(set_to_none=True)
             loss = upsample_anti_imaging_loss(gen)
@@ -193,6 +197,23 @@ class MSDAntiCheatTests(unittest.TestCase):
         # Mirror loss must strongly penalize (-1)^n mirroring while barely reacting to random HF air.
         self.assertGreater(loss_mir.item(), 5e-2)
         self.assertGreater(loss_mir.item(), loss_air.item() * 20.0)
+
+        # Penultimate stride-2 (Fs/4) cosine-modulated sidebands (Fs/4 - f and Fs/4 + f) must also
+        # be caught cleanly without touching 0..Fs/8 fundamental voice frequencies.
+        carrier_q = torch.cos(0.5 * torch.pi * torch.arange(sr, dtype=torch.float32)).view(1, 1, -1)
+        u2_mirror = 0.05 * (real_lo * carrier_q)
+        y_u2 = (wave + u2_mirror).detach().requires_grad_(True)
+        loss_u2 = nyquist_mirror_loss(y_u2, wave)
+        self.assertGreater(loss_u2.item(), 5e-2)
+        self.assertGreater(loss_u2.item(), loss_air.item() * 20.0)
+        loss_u2.backward()
+        self.assertTrue(torch.isfinite(y_u2.grad).all())
+        self.assertGreater((y_u2.grad * u2_mirror).sum().item(), 0.0)
+        u2_grad_spec = torch.fft.rfft(y_u2.grad.squeeze(1), dim=-1)
+        n_q = u2_grad_spec.size(-1) // 4
+        lo_u2_grad = u2_grad_spec[:, : n_q - 16].abs().pow(2).sum().item()
+        sb_u2_grad = u2_grad_spec[:, n_q + 16 : 3 * n_q].abs().pow(2).sum().item()
+        self.assertGreater(sb_u2_grad, lo_u2_grad * 20.0)
 
         # Embedding a single mirrored clip inside a multi-pitch batch must not dilute its
         # per-clip coherence across unrelated clips (only the standard 1/B mean scaling applies).
