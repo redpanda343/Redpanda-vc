@@ -213,6 +213,7 @@ class DiscriminatorP(torch.nn.Module):
         self.lrelu = torch.nn.LeakyReLU(LRELU_SLOPE, inplace=True)
 
     def forward(self, x):
+        x = _remove_dc(x)
         fmap = []
         b, c, t = x.shape
         if t % self.period != 0:

@@ -6,7 +6,11 @@ from types import SimpleNamespace
 
 import torch
 
-from rvc.algorithm.discriminators import DiscriminatorS, MultiPeriodDiscriminator
+from rvc.algorithm.discriminators import (
+    DiscriminatorP,
+    DiscriminatorS,
+    MultiPeriodDiscriminator,
+)
 from rvc.algorithm.synthesizers import Synthesizer
 from rvc.train.train import (
     DISC_JITTER_SHIFT,
@@ -29,6 +33,19 @@ class MSDAntiCheatTests(unittest.TestCase):
                 branch = DiscriminatorS(full_msd=full_msd).eval()
                 base_score, base_fmaps = branch(x)
                 dc = torch.tensor([[[0.07]], [[-0.09]]])
+                shifted_score, shifted_fmaps = branch(x + dc)
+                torch.testing.assert_close(shifted_score, base_score, atol=1e-5, rtol=1e-5)
+                for a, b in zip(shifted_fmaps, base_fmaps, strict=True):
+                    torch.testing.assert_close(a, b, atol=1e-5, rtol=1e-5)
+
+    def test_discriminator_p_dc_invariance(self):
+        torch.manual_seed(0)
+        x = torch.randn(2, 1, 2048) * 0.2
+        dc = torch.tensor([[[0.07]], [[-0.09]]])
+        for period in (2, 11):
+            with self.subTest(period=period):
+                branch = DiscriminatorP(period).eval()
+                base_score, base_fmaps = branch(x)
                 shifted_score, shifted_fmaps = branch(x + dc)
                 torch.testing.assert_close(shifted_score, base_score, atol=1e-5, rtol=1e-5)
                 for a, b in zip(shifted_fmaps, base_fmaps, strict=True):
