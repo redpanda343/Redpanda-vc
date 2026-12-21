@@ -191,13 +191,43 @@ class MSDAntiCheatTests(unittest.TestCase):
         loss_air = nyquist_mirror_loss(y_air, wave)
 
         # Mirror loss must strongly penalize (-1)^n mirroring while barely reacting to random HF air.
-        self.assertGreater(loss_mir.item(), 1e-3)
+        self.assertGreater(loss_mir.item(), 1e-2)
         self.assertGreater(loss_mir.item(), loss_air.item() * 20.0)
 
-        # Gradient points cleanly toward removing the mirrored component.
+        # Group-delay / phase-dispersed mirrors (which cancel out across wide bands) must still be caught.
+        delayed_mirror = torch.roll(mirror_comp, shifts=27, dims=-1)
+        y_delayed = (wave + delayed_mirror).detach().requires_grad_(True)
+        loss_delayed = nyquist_mirror_loss(y_delayed, wave)
+        self.assertGreater(loss_delayed.item(), loss_mir.item() * 0.5)
+        loss_delayed.backward()
+        self.assertTrue(torch.isfinite(y_delayed.grad).all())
+        self.assertGreater((y_delayed.grad * delayed_mirror).sum().item(), 0.0)
+
+        # Gradient points cleanly toward removing the mirrored component without touching 0..Fs/4 voice,
+        # and detached denominator prevents cheating by inflating HF noise power.
         loss_mir.backward()
         self.assertTrue(torch.isfinite(y_mirrored.grad).all())
         self.assertGreater((y_mirrored.grad * mirror_comp).sum().item(), 0.0)
+        grad_spec = torch.fft.rfft(y_mirrored.grad.squeeze(1), dim=-1)
+        n_half = grad_spec.size(-1) // 2
+        lo_grad_energy = grad_spec[:, : n_half - 16].abs().pow(2).sum().item()
+        hi_grad_energy = grad_spec[:, n_half + 16 :].abs().pow(2).sum().item()
+        self.assertGreater(hi_grad_energy, lo_grad_energy * 20.0)
+
+        # Pure low-frequency voice with zero HF and loud LF + near-silent HF (-106 dB) stay bounded
+        # (center=False prevents reflect-padding boundary cusps from creating fake Nyquist mirrors).
+        pure_lo = real_lo.detach().requires_grad_(True)
+        loss_pure_lo = nyquist_mirror_loss(pure_lo, wave)
+        self.assertEqual(loss_pure_lo.item(), 0.0)
+        loss_pure_lo.backward()
+        self.assertTrue(torch.isfinite(pure_lo.grad).all())
+        self.assertEqual(pure_lo.grad.abs().max().item(), 0.0)
+
+        quiet_hf = (real_lo + 1e-4 * mirror_comp).detach().requires_grad_(True)
+        loss_quiet = nyquist_mirror_loss(quiet_hf, wave)
+        loss_quiet.backward()
+        self.assertTrue(torch.isfinite(quiet_hf.grad).all())
+        self.assertLess(quiet_hf.grad.abs().max().item(), 1e-2)
 
         # Silence and short signals stay exact zero with finite gradients.
         silence = torch.zeros(2, 1, sr, requires_grad=True)

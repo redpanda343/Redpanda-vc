@@ -62,10 +62,10 @@ DEFAULT_WARMUP_STEPS = 0
 DEFAULT_GRAD_CLIP_NORM = 0.0
 DEFAULT_WEIGHT_DECAY = 0.01
 DISC_JITTER_SHIFT = 64
-MSD0_R1_GAMMA = 4e-4
+MSD0_R1_GAMMA = 1.5e-3
 MSD0_R1_INTERVAL = 16
 UPSAMPLE_EO_WEIGHT = 4.0
-NYQUIST_MIRROR_WEIGHT = 100.0
+NYQUIST_MIRROR_WEIGHT = 120.0
 FP16_D_INIT_SCALE = 2048.0
 FP16_G_INIT_SCALE = 512.0
 FP16_MIN_SCALE = 1.0
@@ -722,19 +722,23 @@ def upsample_anti_imaging_loss(generator):
 _NYQUIST_MIRROR_WINDOWS = {}
 
 
-def nyquist_mirror_energy(y, n_fft=512, hop_length=128, n_bands=4):
-    """Estimate batch-coherent (-1)^n stride-2 Nyquist-mirror energy relative to low-band power.
+def _nyquist_mirror_coherence(
+    y, n_fft=512, hop_length=128, *, detach_lo_and_denom=False, eps=1e-5
+):
+    """Per-bin squared conjugate-mirror coherence |E[Y[k]*Y[N/2-k]]|^2 / (E[|Y[k]|^2]*E[|Y[N/2-k]|^2]).
 
-    Uses an even hop_length so (-1)^n imaging has constant phase across STFT frames and averages
-    the conjugate-mirror cross-spectrum Y[k]*Y[N/2-k] over (batch, coarse sub-band, time).
-    Random-phase high-frequency air, breaths, and sibilants cancel out toward zero.
+    Evaluated per STFT bin (never averaged across coarse frequency bands) so group delay or
+    phase-slope curvature cannot cancel out mirrors, and with an even hop_length so (-1)^n
+    imaging keeps constant phase across frames. When ``detach_lo_and_denom=True``, gradients
+    flow only into the upper mirror half (Fs/4..Fs/2) and cannot inflate the denominator by
+    adding high-frequency noise.
     """
     with torch.amp.autocast(device_type=y.device.type, enabled=False):
         wav = y.float()
         if wav.ndim == 3:
             wav = wav.squeeze(1)
         if wav.size(-1) < n_fft:
-            return wav.new_zeros(())
+            return None
         key = (n_fft, wav.device)
         window = _NYQUIST_MIRROR_WINDOWS.get(key)
         if window is None:
@@ -745,27 +749,34 @@ def nyquist_mirror_energy(y, n_fft=512, hop_length=128, n_bands=4):
             n_fft=n_fft,
             hop_length=hop_length,
             window=window,
+            center=False,
             return_complex=True,
         )
         half = n_fft // 4
-        # Exact mirror pairs (k, n_fft // 2 - k), skipping DC/near-DC and exact Fs/4 midpoint.
-        bins = ((half - 4) // n_bands) * n_bands
-        if bins < n_bands:
-            return wav.new_zeros(())
-        lo = spec[:, 2 : 2 + bins, :]
-        hi = torch.flip(spec[:, n_fft // 2 - 1 - bins : n_fft // 2 - 1, :], dims=[1])
-        batch_size, _, frames = lo.shape
-        lo_g = lo.view(batch_size, n_bands, bins // n_bands, frames)
-        hi_g = hi.view(batch_size, n_bands, bins // n_bands, frames)
-        cross = (lo_g * hi_g).mean(dim=(0, 2, 3))
+        if half <= 4:
+            return None
+        # Exact mirror pairs (k, n_fft // 2 - k), skipping DC/near-DC and the Fs/4 midpoint.
+        lo = spec[:, 2 : half - 2, :]
+        hi = torch.flip(spec[:, half + 3 : n_fft // 2 - 1, :], dims=[1])
+        lo_use = lo.detach() if detach_lo_and_denom else lo
+        cross = (lo_use * hi).mean(dim=(0, 2))
         cross_sq = cross.real.pow(2) + cross.imag.pow(2)
-        lo_pow = (lo_g.real.pow(2) + lo_g.imag.pow(2)).mean(dim=(0, 2, 3))
-        mir_pow = cross_sq / (lo_pow + 1e-6)
-        return mir_pow.sum() / (lo_pow.sum() + 1e-6)
+        lo_pow = (lo_use.real.pow(2) + lo_use.imag.pow(2)).mean(dim=(0, 2))
+        hi_for_pow = hi.detach() if detach_lo_and_denom else hi
+        hi_pow = (hi_for_pow.real.pow(2) + hi_for_pow.imag.pow(2)).mean(dim=(0, 2))
+        return cross_sq / ((lo_pow + eps) * (hi_pow + eps * lo_pow + eps))
+
+
+def nyquist_mirror_energy(y, n_fft=512, hop_length=128):
+    """Mean per-bin squared (-1)^n Nyquist-mirror coherence across (Fs/4..Fs/2)."""
+    coh2 = _nyquist_mirror_coherence(y, n_fft=n_fft, hop_length=hop_length)
+    if coh2 is None:
+        return y.new_zeros((), dtype=torch.float32)
+    return coh2.mean()
 
 
 def nyquist_mirror_loss(y_hat, wave, *, return_raw=False):
-    """Penalize only (-1)^n mirror energy in y_hat that exceeds the real batch's floor."""
+    """Penalize per-bin (-1)^n mirror coherence in y_hat above the real batch's null floor."""
     length = min(y_hat.size(-1), wave.size(-1))
     if length < 512:
         zero = y_hat.new_zeros((), dtype=torch.float32)
@@ -773,10 +784,14 @@ def nyquist_mirror_loss(y_hat, wave, *, return_raw=False):
     y_hat = y_hat[..., :length]
     wave = wave[..., :length]
     with torch.no_grad():
-        real_floor = nyquist_mirror_energy(wave.detach())
-    fake_mir = nyquist_mirror_energy(y_hat)
-    excess = torch.nn.functional.relu(fake_mir - real_floor)
-    return (excess, fake_mir.detach()) if return_raw else excess
+        real_coh = _nyquist_mirror_coherence(wave.detach())
+        if real_coh is None:
+            zero = y_hat.new_zeros((), dtype=torch.float32)
+            return (zero, zero) if return_raw else zero
+        real_floor = torch.maximum(real_coh, real_coh.mean())
+    fake_coh = _nyquist_mirror_coherence(y_hat, detach_lo_and_denom=True)
+    excess = torch.nn.functional.relu(fake_coh - real_floor).mean()
+    return (excess, fake_coh.detach().mean()) if return_raw else excess
 
 
 class DiscriminatorInfo(NamedTuple):
