@@ -65,7 +65,7 @@ DISC_JITTER_SHIFT = 64
 MSD0_R1_GAMMA = 1.5e-3
 MSD0_R1_INTERVAL = 16
 UPSAMPLE_EO_WEIGHT = 4.0
-NYQUIST_MIRROR_WEIGHT = 120.0
+NYQUIST_MIRROR_WEIGHT = 40.0
 FP16_D_INIT_SCALE = 2048.0
 FP16_G_INIT_SCALE = 512.0
 FP16_MIN_SCALE = 1.0
@@ -725,18 +725,21 @@ _NYQUIST_MIRROR_WINDOWS = {}
 def _nyquist_mirror_coherence(
     y, n_fft=512, hop_length=128, *, detach_lo_and_denom=False, eps=1e-5
 ):
-    """Per-bin squared conjugate-mirror coherence |E[Y[k]*Y[N/2-k]]|^2 / (E[|Y[k]|^2]*E[|Y[N/2-k]|^2]).
+    """Per-clip, per-bin squared conjugate-mirror coherence and lo-power bin weights.
 
-    Evaluated per STFT bin (never averaged across coarse frequency bands) so group delay or
-    phase-slope curvature cannot cancel out mirrors, and with an even hop_length so (-1)^n
-    imaging keeps constant phase across frames. When ``detach_lo_and_denom=True``, gradients
-    flow only into the upper mirror half (Fs/4..Fs/2) and cannot inflate the denominator by
-    adding high-frequency noise.
+    Evaluated per clip over time (dim=2) and per STFT bin so multi-pitch batches never dilute
+    a clip's F0 mirror across other clips and group-delay curvature cannot cancel across bands.
+    Uses ``center=False`` to avoid reflect-padding edge cusps and an even ``hop_length`` so
+    (-1)^n imaging keeps constant phase across frames. When ``detach_lo_and_denom=True``,
+    gradients flow only into the upper mirror half (Fs/4..Fs/2) and cannot inflate the
+    denominator by adding high-frequency noise.
     """
     with torch.amp.autocast(device_type=y.device.type, enabled=False):
         wav = y.float()
         if wav.ndim == 3:
             wav = wav.squeeze(1)
+        elif wav.ndim == 1:
+            wav = wav.unsqueeze(0)
         if wav.size(-1) < n_fft:
             return None
         key = (n_fft, wav.device)
@@ -759,24 +762,31 @@ def _nyquist_mirror_coherence(
         lo = spec[:, 2 : half - 2, :]
         hi = torch.flip(spec[:, half + 3 : n_fft // 2 - 1, :], dims=[1])
         lo_use = lo.detach() if detach_lo_and_denom else lo
-        cross = (lo_use * hi).mean(dim=(0, 2))
+        cross = (lo_use * hi).mean(dim=2)
         cross_sq = cross.real.pow(2) + cross.imag.pow(2)
-        lo_pow = (lo_use.real.pow(2) + lo_use.imag.pow(2)).mean(dim=(0, 2))
+        lo_pow = (lo_use.real.pow(2) + lo_use.imag.pow(2)).mean(dim=2)
         hi_for_pow = hi.detach() if detach_lo_and_denom else hi
-        hi_pow = (hi_for_pow.real.pow(2) + hi_for_pow.imag.pow(2)).mean(dim=(0, 2))
-        return cross_sq / ((lo_pow + eps) * (hi_pow + eps * lo_pow + eps))
+        hi_pow = (hi_for_pow.real.pow(2) + hi_for_pow.imag.pow(2)).mean(dim=2)
+        coh2 = cross_sq / ((lo_pow + eps) * (hi_pow + eps * lo_pow + eps))
+        # Blend 75% per-clip low-band power weighting (focusing on each clip's active F0 and
+        # harmonics near Nyquist) with 25% uniform weighting across Fs/4..Fs/2.
+        lo_pow_d = lo_pow.detach()
+        w_lo = lo_pow_d / (lo_pow_d.sum(dim=1, keepdim=True) + eps)
+        weights = 0.75 * w_lo + (0.25 / coh2.size(1))
+        return coh2, weights
 
 
 def nyquist_mirror_energy(y, n_fft=512, hop_length=128):
-    """Mean per-bin squared (-1)^n Nyquist-mirror coherence across (Fs/4..Fs/2)."""
-    coh2 = _nyquist_mirror_coherence(y, n_fft=n_fft, hop_length=hop_length)
-    if coh2 is None:
+    """Mean per-clip weighted squared (-1)^n Nyquist-mirror coherence across (Fs/4..Fs/2)."""
+    result = _nyquist_mirror_coherence(y, n_fft=n_fft, hop_length=hop_length)
+    if result is None:
         return y.new_zeros((), dtype=torch.float32)
-    return coh2.mean()
+    coh2, weights = result
+    return (coh2 * weights).sum(dim=1).mean()
 
 
 def nyquist_mirror_loss(y_hat, wave, *, return_raw=False):
-    """Penalize per-bin (-1)^n mirror coherence in y_hat above the real batch's null floor."""
+    """Penalize per-clip, per-bin (-1)^n mirror coherence above the real batch's null floor."""
     length = min(y_hat.size(-1), wave.size(-1))
     if length < 512:
         zero = y_hat.new_zeros((), dtype=torch.float32)
@@ -784,14 +794,17 @@ def nyquist_mirror_loss(y_hat, wave, *, return_raw=False):
     y_hat = y_hat[..., :length]
     wave = wave[..., :length]
     with torch.no_grad():
-        real_coh = _nyquist_mirror_coherence(wave.detach())
-        if real_coh is None:
+        real_result = _nyquist_mirror_coherence(wave.detach())
+        if real_result is None:
             zero = y_hat.new_zeros((), dtype=torch.float32)
             return (zero, zero) if return_raw else zero
-        real_floor = torch.maximum(real_coh, real_coh.mean())
-    fake_coh = _nyquist_mirror_coherence(y_hat, detach_lo_and_denom=True)
-    excess = torch.nn.functional.relu(fake_coh - real_floor).mean()
-    return (excess, fake_coh.detach().mean()) if return_raw else excess
+        real_coh, real_w = real_result
+        real_batch_floor = (real_coh * real_w).sum(dim=1).mean()
+        real_floor = torch.maximum(real_coh, real_batch_floor * 2.0)
+    fake_coh, fake_w = _nyquist_mirror_coherence(y_hat, detach_lo_and_denom=True)
+    excess = (torch.nn.functional.relu(fake_coh - real_floor) * fake_w).sum(dim=1).mean()
+    raw = (fake_coh.detach() * fake_w).sum(dim=1).mean()
+    return (excess, raw) if return_raw else excess
 
 
 class DiscriminatorInfo(NamedTuple):

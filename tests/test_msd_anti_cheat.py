@@ -191,8 +191,22 @@ class MSDAntiCheatTests(unittest.TestCase):
         loss_air = nyquist_mirror_loss(y_air, wave)
 
         # Mirror loss must strongly penalize (-1)^n mirroring while barely reacting to random HF air.
-        self.assertGreater(loss_mir.item(), 1e-2)
+        self.assertGreater(loss_mir.item(), 5e-2)
         self.assertGreater(loss_mir.item(), loss_air.item() * 20.0)
+
+        # Embedding a single mirrored clip inside a multi-pitch batch must not dilute its
+        # per-clip coherence across unrelated clips (only the standard 1/B mean scaling applies).
+        solo_y = (wave[:1] + mirror_comp[:1]).detach().requires_grad_(True)
+        nyquist_mirror_loss(solo_y, wave[:1]).backward()
+        solo_grad_rms = solo_y.grad[0].pow(2).mean().sqrt().item()
+
+        mixed_real = torch.cat([wave[:1], wave[1:].repeat(5, 1, 1)], dim=0)  # B=16
+        mixed_fake = mixed_real.clone()
+        mixed_fake[:1] = wave[:1] + mirror_comp[:1]
+        mixed_fake = mixed_fake.detach().requires_grad_(True)
+        nyquist_mirror_loss(mixed_fake, mixed_real).backward()
+        mixed_scaled_grad_rms = mixed_fake.grad[0].pow(2).mean().sqrt().item() * mixed_real.size(0)
+        self.assertGreater(mixed_scaled_grad_rms, solo_grad_rms * 0.7)
 
         # Group-delay / phase-dispersed mirrors (which cancel out across wide bands) must still be caught.
         delayed_mirror = torch.roll(mirror_comp, shifts=27, dims=-1)
