@@ -7,12 +7,19 @@ from unittest.mock import patch
 import torch
 
 from rvc.algorithm.attentions import MultiHeadAttention
+from rvc.algorithm.discriminators import (
+    DiscriminatorP,
+    DiscriminatorR,
+    DiscriminatorS,
+)
 from rvc.algorithm.generators.hifigan import HiFiGANGenerator
 from rvc.algorithm.generators.hifigan_nsf import HiFiGANNSFGenerator
 from rvc.algorithm.generators.refinegan import RefineGANGenerator
 from rvc.train.train import (
     FP16_D_INIT_SCALE,
     FP16_G_INIT_SCALE,
+    FP16_MAX_SCALE,
+    FP16_MIN_SCALE,
     Trainer,
     ddp_reduce_dtype,
     parse_arguments,
@@ -205,6 +212,196 @@ class FP16StabilityTests(unittest.TestCase):
             _, _, _, _, g_sd, _ = load_checkpoint(str(g_path), trainer.net_g, trainer.optim_g)
             self.assertEqual(d_sd["scale"], FP16_D_INIT_SCALE)
             self.assertEqual(g_sd["scale"], FP16_G_INIT_SCALE / 2.0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for FP16 autocast tests")
+    def test_discriminators_input_conv_fp32_under_fp16_autocast_and_half_inference(self):
+        device = torch.device("cuda:0")
+        torch.manual_seed(0)
+        silence = torch.zeros(1, 1, 4096, device=device)
+
+        # Disable cuDNN on GTX 16xx Turing GPUs (known cuDNN 9 FP16 grouped-conv bug).
+        prev_cudnn = torch.backends.cudnn.enabled
+        if "GTX16" in torch.cuda.get_device_name(device).upper().replace(" ", ""):
+            torch.backends.cudnn.enabled = False
+        try:
+            for disc in (
+                DiscriminatorS().to(device),
+                DiscriminatorP(2).to(device),
+                DiscriminatorR([512, 50, 240]).to(device),
+            ):
+                disc.train()
+                disc.zero_grad(set_to_none=True)
+                with torch.amp.autocast("cuda", dtype=torch.float16):
+                    _, fmap = disc(silence)
+                self.assertEqual(fmap[0].dtype, torch.float32)
+                # Large coherent gradient (> FP16 max 65504 after spatial reduction) must
+                # stay finite on convs[0].bias instead of overflowing to inf.
+                grad_out = torch.full_like(fmap[0], 100.0)
+                fmap[0].backward(grad_out)
+                self.assertTrue(torch.isfinite(disc.convs[0].bias.grad).all())
+                self.assertGreater(disc.convs[0].bias.grad.abs().max().item(), 65504.0)
+
+                # Pure .half() eval without autocast must also succeed.
+                disc_half = disc.half().eval()
+                with torch.no_grad():
+                    out_half, _ = disc_half(silence.half())
+                self.assertEqual(out_half.dtype, torch.float16)
+                self.assertTrue(torch.isfinite(out_half).all())
+        finally:
+            torch.backends.cudnn.enabled = prev_cudnn
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for FP16 resume tests")
+    def test_fp16_resume_scaler_validation_floor_and_reset_optimizer(self):
+        cfg = HParams(**json.loads(Path("rvc/configs/40000.json").read_text()))
+        cfg.model.hidden_channels = cfg.model.inter_channels = 8
+        cfg.model.filter_channels = 16
+        cfg.model.upsample_initial_channel = 32
+        cfg.model.n_layers = 1
+
+        def build_trainer(tmp_dir, extra_args=()):
+            args = parse_arguments([
+                "--model-name", "fp16_resume", "--sample-rate", "40000", "--gpus", "0",
+                "--total-steps", "20", "--save-every-steps", "10", "--batch-size", "1",
+                *extra_args,
+            ])
+            args.experiment_dir = str(tmp_dir)
+            args.train_dtype = torch.float16
+            trainer = Trainer(0, 1, args, cfg, torch.device("cuda:0"))
+            trainer.sampler = [0] * 10
+            trainer.build_models(None)
+            return trainer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t0 = build_trainer(tmp)
+            d_path = Path(tmp) / "D_10.pth"
+            g_path = Path(tmp) / "G_10.pth"
+            save_checkpoint(t0.net_d, t0.optim_d, 1e-4, 1, str(d_path), t0.scaler_d, {"step": 10})
+            save_checkpoint(t0.net_g, t0.optim_g, 1e-4, 1, str(g_path), t0.scaler_g, {"step": 10, "epoch_step": 0})
+
+            def rewrite_scalers(d_scaler, g_scaler):
+                d_raw = torch.load(d_path, map_location="cpu", weights_only=True)
+                g_raw = torch.load(g_path, map_location="cpu", weights_only=True)
+                d_raw["scaler"] = d_scaler
+                g_raw["scaler"] = g_scaler
+                torch.save(d_raw, d_path)
+                torch.save(g_raw, g_path)
+
+            base_sd = {
+                "growth_factor": 2.0,
+                "backoff_factor": 0.5,
+                "growth_interval": 2000,
+                "_growth_tracker": 5,
+            }
+
+            # 1. Independent valid scalers restore cleanly.
+            rewrite_scalers(dict(base_sd, scale=32.0), dict(base_sd, scale=128.0))
+            t1 = build_trainer(tmp)
+            t1.restore(str(g_path), str(d_path))
+            self.assertEqual(t1.scaler_d.get_scale(), 32.0)
+            self.assertEqual(t1.scaler_g.get_scale(), 128.0)
+
+            # 2. Legacy D-only scaler falls back cleanly to G.
+            rewrite_scalers(dict(base_sd, scale=64.0), {})
+            t2 = build_trainer(tmp)
+            t2.restore(str(g_path), str(d_path))
+            self.assertEqual(t2.scaler_d.get_scale(), 64.0)
+            self.assertEqual(t2.scaler_g.get_scale(), 64.0)
+
+            # 3. Corrupted zero / NaN scalers are rejected instead of turning weights into NaN.
+            rewrite_scalers(dict(base_sd, scale=0.0), dict(base_sd, scale=float("nan")))
+            t3 = build_trainer(tmp)
+            t3.restore(str(g_path), str(d_path))
+            self.assertEqual(t3.scaler_d.get_scale(), FP16_D_INIT_SCALE)
+            self.assertEqual(t3.scaler_g.get_scale(), FP16_G_INIT_SCALE)
+            t3.optim_d.zero_grad(set_to_none=True)
+            d_param = next(t3.net_d.parameters())
+            t3.scaler_d.scale(d_param.float().pow(2).mean()).backward()
+            _, d_stepped = t3.finish_optimizer_step(
+                t3.optim_d, t3.net_d, False, True, label="D", scaler=t3.scaler_d
+            )
+            self.assertTrue(d_stepped)
+            self.assertTrue(torch.isfinite(d_param).all())
+
+            # 4. Tiny positive scale is clamped to FP16_MIN_SCALE, and --reset-optimizer resets scalers.
+            rewrite_scalers(dict(base_sd, scale=0.25), dict(base_sd, scale=65536.0))
+            t4 = build_trainer(tmp)
+            t4.restore(str(g_path), str(d_path))
+            self.assertEqual(t4.scaler_d.get_scale(), FP16_MIN_SCALE)
+            self.assertEqual(t4.scaler_g.get_scale(), FP16_MAX_SCALE)
+
+            t5 = build_trainer(tmp, extra_args=("--reset-optimizer",))
+            t5.restore(str(g_path), str(d_path))
+            self.assertEqual(t5.scaler_d.get_scale(), FP16_D_INIT_SCALE)
+            self.assertEqual(t5.scaler_g.get_scale(), FP16_G_INIT_SCALE)
+
+            # 5. Overflow at FP16_MIN_SCALE still reports stepped=False and floors scale at FP16_MIN_SCALE.
+            t4.optim_d.zero_grad(set_to_none=True)
+            p = next(t4.net_d.parameters())
+            t4.scaler_d.scale(p.float().sum() * 1e39).backward()
+            _, stepped = t4.finish_optimizer_step(
+                t4.optim_d, t4.net_d, False, True, label="D", scaler=t4.scaler_d
+            )
+            self.assertFalse(stepped)
+            self.assertEqual(t4.scaler_d.get_scale(), FP16_MIN_SCALE)
+            self.assertTrue(torch.isfinite(p).all())
+
+    def test_record_losses_ignores_nonfinite_steps_without_poisoning_window(self):
+        cfg = HParams(**json.loads(Path("rvc/configs/40000.json").read_text()))
+        cfg.model.hidden_channels = cfg.model.inter_channels = 8
+        cfg.model.filter_channels = 16
+        cfg.model.upsample_initial_channel = 32
+        cfg.model.n_layers = 1
+
+        class _DummyWriter:
+            def __init__(self):
+                self.scalars = {}
+
+            def add_scalar(self, key, value, step):
+                self.scalars[key] = value
+
+        class _DummyProgress:
+            def set_postfix_str(self, *_args, **_kwargs):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            args = parse_arguments([
+                "--model-name", "loss_guard", "--sample-rate", "40000", "--gpus", "0",
+                "--total-steps", "5", "--save-every-steps", "5", "--batch-size", "1",
+            ])
+            args.experiment_dir = tmp
+            args.train_dtype = torch.float32
+            trainer = Trainer(0, 1, args, cfg, torch.device("cpu"))
+            trainer.build_models(None)
+            trainer.log_interval = 3
+            trainer.writer = _DummyWriter()
+            trainer.progress = _DummyProgress()
+
+            # 2 finite steps + 1 non-finite overflow step -> average of the 2 finite steps.
+            for step, vec in enumerate(
+                (
+                    torch.tensor([10.0, 2.0, 1.0, 3.0, 4.0, 2.0]),
+                    torch.tensor([float("nan"), float("inf"), 1.0, 3.0, 4.0, 2.0]),
+                    torch.tensor([20.0, 4.0, 3.0, 5.0, 6.0, 4.0]),
+                ),
+                start=1,
+            ):
+                trainer.global_step = step
+                trainer.record_losses(vec, (1.0, 2.0))
+
+            self.assertAlmostEqual(trainer.writer.scalars["loss/g/total"], 15.0, places=5)
+            self.assertAlmostEqual(trainer.writer.scalars["loss/d/adv"], 3.0, places=5)
+            self.assertAlmostEqual(trainer.writer.scalars["loss/g/mel"], 5.0, places=5)
+            self.assertEqual(trainer.logged_losses, (15.0, 3.0, 5.0))
+
+            # All-non-finite window must not produce 0/0 NaN losses.
+            trainer.writer.scalars.clear()
+            for step in (4, 5, 6):
+                trainer.global_step = step
+                trainer.record_losses(
+                    torch.tensor([float("nan")] * 6), (float("inf"), float("inf"))
+                )
+            self.assertNotIn("loss/g/total", trainer.writer.scalars)
+            self.assertEqual(trainer.batch_count.item(), 0.0)
 
 
 if __name__ == "__main__":

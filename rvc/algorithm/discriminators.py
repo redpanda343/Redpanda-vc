@@ -157,8 +157,14 @@ class DiscriminatorS(torch.nn.Module):
     def forward(self, x):
         x = _remove_dc(x)
         fmap = []
-        for conv in self.convs:
-            x = self.lrelu(conv(x))
+        for idx, conv in enumerate(self.convs):
+            if idx == 0:
+                # Keep the full-resolution input conv in FP32 under autocast so
+                # quiet or silent clips cannot overflow its bias gradients in FP16.
+                with torch.amp.autocast(x.device.type, enabled=False):
+                    x = self.lrelu(conv(x.to(conv.weight.dtype)))
+            else:
+                x = self.lrelu(conv(x))
             fmap.append(x)
         x = self.conv_post(x)
         fmap.append(x)
@@ -221,8 +227,15 @@ class DiscriminatorP(torch.nn.Module):
             x = torch.nn.functional.pad(x, (0, n_pad), "reflect")
         x = x.view(b, c, -1, self.period)
 
-        for conv in self.convs:
-            x = self.lrelu(conv(x))
+        for idx, conv in enumerate(self.convs):
+            if idx == 0:
+                # Keep the full-resolution input conv in FP32 under autocast: on quiet
+                # or silent clips, coherent spatial gradients into the 32-channel bias
+                # overflow FP16 even at low loss scales.
+                with torch.amp.autocast(x.device.type, enabled=False):
+                    x = self.lrelu(conv(x.to(conv.weight.dtype)))
+            else:
+                x = self.lrelu(conv(x))
             fmap.append(x)
         x = self.conv_post(x)
         fmap.append(x)
@@ -291,8 +304,16 @@ class DiscriminatorR(torch.nn.Module):
 
         x = self.spectrogram(x).unsqueeze(1)
 
-        for layer in self.convs:
-            x = F.leaky_relu(layer(x), self.lrelu_slope, inplace=True)
+        for idx, layer in enumerate(self.convs):
+            if idx == 0:
+                # spectrogram() already outputs FP32; keep the 1->32 input conv in FP32
+                # under autocast so quiet/silent STFT frames do not overflow bias grads.
+                with torch.amp.autocast(x.device.type, enabled=False):
+                    x = F.leaky_relu(
+                        layer(x.to(layer.weight.dtype)), self.lrelu_slope, inplace=True
+                    )
+            else:
+                x = F.leaky_relu(layer(x), self.lrelu_slope, inplace=True)
             fmap.append(x)
         x = self.conv_post(x)
         fmap.append(x)

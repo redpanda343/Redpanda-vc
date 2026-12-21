@@ -67,6 +67,8 @@ MSD0_R1_INTERVAL = 16
 UPSAMPLE_EO_WEIGHT = 4.0
 FP16_D_INIT_SCALE = 2048.0
 FP16_G_INIT_SCALE = 512.0
+FP16_MIN_SCALE = 1.0
+FP16_MAX_SCALE = 65536.0
 
 # experimental settings
 randomized = True
@@ -251,7 +253,7 @@ def parse_arguments(argv=None):
         default="auto",
         help=(
             "Gradient communication precision. Auto uses BF16 on Ampere+ NCCL GPUs for mixed-precision "
-            "training, safe pre-divided FP16 on older CUDA GPUs under FP16 training, and FP32 otherwise."
+            "training and FP32 otherwise."
         ),
     )
     parser.add_argument(
@@ -1008,7 +1010,7 @@ class Trainer:
         self._micro_batches = []
         self.global_step = 0
         self.loss_sums = torch.zeros(6, device=device, dtype=torch.float32)
-        self.batch_count = 0
+        self.batch_count = torch.zeros(1, device=device, dtype=torch.float32)
         self.cache = None
         self.dataset = None
         self.loader = None
@@ -1492,12 +1494,17 @@ class Trainer:
                 print(f"Could not resume from the checkpoints in {self.args.experiment_dir}: {e}")
                 print("Fix or remove them, or enable cleanup to start over from the pretrained models.")
                 sys.exit(1)
-            if d_scaler_dict:
-                self.scaler_d.load_state_dict(d_scaler_dict)
-            if g_scaler_dict:
-                self.scaler_g.load_state_dict(g_scaler_dict)
-            elif d_scaler_dict:
-                self.scaler_g.load_state_dict(d_scaler_dict)
+            if not reset:
+                d_loaded = self._restore_grad_scaler(
+                    self.scaler_d, d_scaler_dict, "D", FP16_D_INIT_SCALE
+                )
+                g_loaded = self._restore_grad_scaler(
+                    self.scaler_g, g_scaler_dict, "G", FP16_G_INIT_SCALE
+                )
+                if not g_loaded and d_loaded:
+                    self._restore_grad_scaler(
+                        self.scaler_g, d_scaler_dict, "G", FP16_G_INIT_SCALE
+                    )
             step = extra.get("step")
             if d_extra.get("step") not in (None, step):
                 print(
@@ -1523,6 +1530,55 @@ class Trainer:
         self.load_pretrained(self.net_g, self.args.pretrained_g, "G", match_speakers=True)
         self.load_pretrained(self.net_d, self.args.pretrained_d, "D")
         return 1, 0, {}
+
+    def _restore_grad_scaler(self, scaler, state_dict, label, init_scale):
+        """Load a saved GradScaler state dict only if its fields are finite and valid."""
+        if not scaler.is_enabled() or not state_dict:
+            return False
+        try:
+            scale = float(state_dict["scale"])
+            growth_factor = float(state_dict["growth_factor"])
+            backoff_factor = float(state_dict["backoff_factor"])
+            growth_interval = int(state_dict["growth_interval"])
+            growth_tracker = int(state_dict["_growth_tracker"])
+        except (KeyError, TypeError, ValueError):
+            if self.rank == 0:
+                print(
+                    f"Ignoring malformed FP16 scaler state for {label}; "
+                    f"restarting scale at {init_scale:g}."
+                )
+            return False
+        if (
+            not math.isfinite(scale)
+            or scale <= 0.0
+            or not math.isfinite(growth_factor)
+            or growth_factor <= 1.0
+            or not math.isfinite(backoff_factor)
+            or not (0.0 < backoff_factor < 1.0)
+            or growth_interval < 1
+            or growth_tracker < 0
+        ):
+            if self.rank == 0:
+                print(
+                    f"Ignoring invalid FP16 scaler state for {label} (scale={scale:g}); "
+                    f"restarting scale at {init_scale:g}."
+                )
+            return False
+        clamped_scale = min(max(scale, FP16_MIN_SCALE), FP16_MAX_SCALE)
+        if clamped_scale != scale and self.rank == 0:
+            print(
+                f"Clamping restored FP16 scaler for {label} from {scale:g} to {clamped_scale:g}."
+            )
+        scaler.load_state_dict(
+            {
+                "scale": clamped_scale,
+                "growth_factor": growth_factor,
+                "backoff_factor": backoff_factor,
+                "growth_interval": growth_interval,
+                "_growth_tracker": growth_tracker,
+            }
+        )
+        return True
 
     def rng_state(self):
         state = {"cpu": torch.get_rng_state()}
@@ -1762,18 +1818,26 @@ class Trainer:
             scaler.step(optimizer)
             if update_scaler:
                 scaler.update()
+            scale_after = scaler.get_scale()
             stepped = (
-                (scaler.get_scale() >= scale_before and scale_before > 0)
+                (scale_after >= scale_before and scale_before > 0)
                 if update_scaler
                 else True
             )
+            if update_scaler:
+                if not math.isfinite(scale_after) or scale_after < FP16_MIN_SCALE:
+                    scaler.update(FP16_MIN_SCALE)
+                    scale_after = FP16_MIN_SCALE
+                elif scale_after > FP16_MAX_SCALE:
+                    scaler.update(FP16_MAX_SCALE)
+                    scale_after = FP16_MAX_SCALE
             if not stepped:
                 self._skipped_steps[label] += 1
                 skipped = self._skipped_steps[label]
                 if self.rank == 0 and (skipped <= 10 or skipped % 50 == 0):
                     print(
                         f"Skipped {label} step {self.global_step + 1} due to FP16 overflow "
-                        f"(scale {scale_before:g} -> {scaler.get_scale():g}) "
+                        f"(scale {scale_before:g} -> {scale_after:g}) "
                         f"[total skipped: {skipped}]."
                     )
             return norm if log_grad_norm else None, stepped
@@ -2190,37 +2254,48 @@ class Trainer:
         return out
 
     def record_losses(self, losses, grad_norms, extra_grad_norms=None):
-        if isinstance(losses, torch.Tensor):
-            self.loss_sums.add_(losses.detach().float())
-        else:
-            self.loss_sums.add_(torch.stack([loss.detach() for loss in losses]).float())
-        self.batch_count += 1
+        loss_vec = (
+            losses.detach().float()
+            if isinstance(losses, torch.Tensor)
+            else torch.stack([loss.detach() for loss in losses]).float()
+        )
+        # Skip non-finite vectors without a per-step CPU sync so one overflowed
+        # micro-batch cannot poison TensorBoard averages for the whole log window.
+        finite = torch.isfinite(loss_vec).all()
+        self.loss_sums.add_(torch.where(finite, loss_vec, torch.zeros_like(loss_vec)))
+        self.batch_count.add_(finite.to(self.batch_count.dtype))
         if self.global_step % self.log_interval != 0:
             return
-        totals = torch.cat((self.loss_sums, self.loss_sums.new_tensor([self.batch_count])))
+        totals = torch.cat((self.loss_sums, self.batch_count))
         if self.world_size > 1:
             if dist.get_backend() == "gloo" and totals.is_cuda:
                 totals = totals.cpu()
             dist.reduce(totals, dst=0, op=dist.ReduceOp.SUM)
         if self.rank == 0:
-            loss_values = (totals[:-1] / totals[-1]).cpu().tolist()
-            self.logged_losses = (loss_values[0], loss_values[1], loss_values[4])
-            self.update_postfix()
+            finite_count = float(totals[-1].item())
             gradient_values = [
                 float(value.item()) if isinstance(value, torch.Tensor) else float(value)
                 for value in grad_norms
             ]
             scalars = {
-                "loss/g/total": loss_values[0],
-                "loss/d/adv": loss_values[1],
                 "learning_rate": self.optim_g.param_groups[0]["lr"],
-                "loss/g/adv": loss_values[2],
-                "loss/g/fm": loss_values[3],
-                "loss/g/mel": loss_values[4],
-                "loss/g/kl": loss_values[5],
                 "grad/norm_d": gradient_values[0],
                 "grad/norm_g": gradient_values[1],
             }
+            if finite_count > 0:
+                loss_values = (totals[:-1] / finite_count).cpu().tolist()
+                self.logged_losses = (loss_values[0], loss_values[1], loss_values[4])
+                self.update_postfix()
+                scalars.update(
+                    {
+                        "loss/g/total": loss_values[0],
+                        "loss/d/adv": loss_values[1],
+                        "loss/g/adv": loss_values[2],
+                        "loss/g/fm": loss_values[3],
+                        "loss/g/mel": loss_values[4],
+                        "loss/g/kl": loss_values[5],
+                    }
+                )
             if extra_grad_norms:
                 for key, value in extra_grad_norms.items():
                     scalars[key] = (
@@ -2238,16 +2313,17 @@ class Trainer:
                 scalars["diag/fp16_scale_g"] = float(self.scaler_g.get_scale())
             if self.last_batch is not None:
                 y_hat = self.last_batch[2]
-                scalars["diag/g_dc_abs"] = float(
-                    y_hat.float().mean(dim=-1).abs().mean().item()
-                )
+                if torch.isfinite(y_hat).all():
+                    scalars["diag/g_dc_abs"] = float(
+                        y_hat.float().mean(dim=-1).abs().mean().item()
+                    )
             summarize(
                 writer=self.writer,
                 global_step=self.global_step,
                 scalars=scalars,
             )
         self.loss_sums.zero_()
-        self.batch_count = 0
+        self.batch_count.zero_()
 
     def generator(self):
         return self.net_g.module if hasattr(self.net_g, "module") else self.net_g
@@ -2320,7 +2396,8 @@ class Trainer:
         if self.rank != 0:
             return
         args = self.args
-        self.summarize_mels(*self.last_batch)
+        if self.last_batch is not None and torch.isfinite(self.last_batch[2]).all():
+            self.summarize_mels(*self.last_batch)
         weights = self.weights_path(epoch)
         if (args.save_every_weights or final) and not os.path.exists(weights):
             self.exporter.submit(
