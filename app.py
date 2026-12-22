@@ -3,6 +3,13 @@ import os
 import shutil
 import sys
 
+
+if __name__ == "__main__":
+    from shared.updater import update_and_restart
+
+    update_and_restart(__file__, "WebUI")
+
+
 # We need the CWD for finding the config file, but while we're at it, add it to sys.path
 now_dir = os.getcwd()
 sys.path.append(now_dir)
