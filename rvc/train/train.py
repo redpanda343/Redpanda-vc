@@ -298,6 +298,11 @@ def parse_arguments(argv=None):
         action="store_true",
         help="Use multi-scale mel spectrogram loss instead of single-scale mel L1 loss.",
     )
+    parser.add_argument(
+        "--speaker-cond-lr-boost",
+        action="store_true",
+        help="Apply a decaying LR boost to emb_g and speaker conditioning layers during multi-speaker training.",
+    )
     parser.add_argument("--save-only-latest", action="store_true")
     parser.add_argument(
         "--save-every-weights",
@@ -1369,6 +1374,8 @@ class Trainer:
             options.append("full HiFi-GAN MSD")
         if args.multiscale_mel_loss:
             options.append("multiscale mel loss")
+        if args.speaker_cond_lr_boost and rows > 1:
+            options.append("speaker-cond LR boost")
         if args.torch_compile != "off":
             options.append(f"torch.compile {args.torch_compile}")
         if self.cuda_graphs:
@@ -1578,7 +1585,10 @@ class Trainer:
         adam_eps = float(config.train.eps)
         self.optim_g = optimizer(
             build_optimizer_param_groups(
-                net_g, split_speaker_cond=config.model.spk_embed_dim > 1
+                net_g,
+                split_speaker_cond=(
+                    args.speaker_cond_lr_boost and config.model.spk_embed_dim > 1
+                ),
             ),
             base_lr * g_lr_coeff,
             betas=config.train.betas,

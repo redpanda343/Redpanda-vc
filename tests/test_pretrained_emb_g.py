@@ -1,8 +1,11 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
+from click.testing import CliRunner
 
 from rvc.train.train import (
     SPEAKER_COND_BOOST_MAX,
@@ -10,9 +13,10 @@ from rvc.train.train import (
     SPEAKER_EMB_BOOST_MIN,
     Trainer,
     build_optimizer_param_groups,
+    parse_arguments,
     speaker_cond_lr_multiplier,
 )
-from rvc.train.utils import load_checkpoint, save_checkpoint
+from rvc.train.utils import HParams, load_checkpoint, save_checkpoint
 
 
 class _DummyCondBlock(torch.nn.Module):
@@ -162,6 +166,91 @@ class PretrainedSpeakerEmbeddingTests(unittest.TestCase):
             self.assertTrue(
                 torch.equal(reloaded_opt.state[model.emb_g.weight]["exp_avg"], saved_emb_avg)
             )
+
+    def test_speaker_cond_lr_boost_cli_opt_in(self):
+        import core
+
+        for flags in ([], ["--speaker-cond-lr-boost"]):
+            with patch("core.subprocess.run") as run:
+                run.return_value.returncode = 0
+                result = CliRunner().invoke(
+                    core.cli,
+                    [
+                        "train",
+                        "--model-name",
+                        "spk_boost_test",
+                        "--sample-rate",
+                        "40000",
+                        *flags,
+                    ],
+                )
+                self.assertEqual(result.exit_code, 0, result.output)
+                args = parse_arguments(run.call_args.args[0][2:])
+                self.assertEqual(args.speaker_cond_lr_boost, bool(flags))
+
+    def test_speaker_cond_lr_boost_webui_opt_in(self):
+        import gradio as gr
+        from tabs.train.rvc import rvc_train_tab
+
+        with gr.Blocks(analytics_enabled=False) as ui:
+            rvc_train_tab()
+        callback = next(fn for fn in ui.fns.values() if fn.name == "start_training")
+        values = {c.label: c.value for c in callback.inputs}
+        self.assertFalse(values["Speaker Conditioning LR Boost"])
+
+        values["GPU Number"] = "0"
+        with patch("core.start_training", return_value="Started") as start:
+            callback.fn(*(values[c.label] for c in callback.inputs))
+        args = parse_arguments(start.call_args.args[0][2:])
+        self.assertFalse(args.speaker_cond_lr_boost)
+
+        values["Speaker Conditioning LR Boost"] = True
+        with patch("core.start_training", return_value="Started") as start:
+            callback.fn(*(values[c.label] for c in callback.inputs))
+        args = parse_arguments(start.call_args.args[0][2:])
+        self.assertTrue(args.speaker_cond_lr_boost)
+
+    def test_trainer_build_models_gates_speaker_cond_lr_boost(self):
+        base_cfg = json.loads(Path("rvc/configs/40000.json").read_text())
+        cases = (
+            (4, False, [None, None]),
+            (4, True, [None, None, "cond", "emb"]),
+            (1, True, [None, None]),
+        )
+        for speakers, enabled, expected_roles in cases:
+            with self.subTest(speakers=speakers, enabled=enabled), tempfile.TemporaryDirectory() as tmp:
+                cfg = HParams(**json.loads(json.dumps(base_cfg)))
+                cfg.model.hidden_channels = cfg.model.inter_channels = 8
+                cfg.model.filter_channels = 16
+                cfg.model.upsample_initial_channel = 32
+                cfg.model.n_layers = 1
+                (Path(tmp) / "model_info.json").write_text(
+                    json.dumps({"speakers_id": speakers}), encoding="utf-8"
+                )
+                argv = [
+                    "--model-name",
+                    "spk_boost_test",
+                    "--sample-rate",
+                    "40000",
+                    "--gpus",
+                    "0",
+                    "--total-steps",
+                    "5",
+                    "--save-every-steps",
+                    "5",
+                    "--batch-size",
+                    "1",
+                ]
+                if enabled:
+                    argv.append("--speaker-cond-lr-boost")
+                args = parse_arguments(argv)
+                args.experiment_dir = Path(tmp)
+                trainer = Trainer(0, 1, args, cfg, torch.device("cpu"))
+                trainer.build_models(None)
+                roles = [group.get("lr_role") for group in trainer.optim_g.param_groups]
+                self.assertEqual(roles, expected_roles)
+                if "emb" in expected_roles:
+                    self.assertEqual(trainer.optim_g.param_groups[-1]["weight_decay"], 0.0)
 
 
 if __name__ == "__main__":

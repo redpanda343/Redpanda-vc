@@ -773,6 +773,14 @@ def rvc_train_tab():
                         value=False,
                         interactive=True,
                     )
+                    speaker_cond_lr_boost = gr.Checkbox(
+                        label=i18n("Speaker Conditioning LR Boost"),
+                        info=i18n(
+                            "Multi-speaker only. Applies a cosine-decaying LR boost over 10,000 steps to speaker conditioning layers (10x to 1x) and emb_g (10x to 3x, zero weight decay). Keep enabled when resuming checkpoints trained with this option."
+                        ),
+                        value=False,
+                        interactive=True,
+                    )
             with gr.Row():
                 lr_schedule = gr.Radio(
                     label=i18n("Learning Rate Schedule"),
@@ -1021,6 +1029,7 @@ def rvc_train_tab():
                 use_v3_disc,
                 use_multiscale_mel,
                 use_full_msd,
+                use_speaker_cond_lr_boost,
             ) = args
             message = start_train_script(
                 *arguments,
@@ -1046,6 +1055,7 @@ def rvc_train_tab():
                 v3_discriminator=use_v3_disc,
                 multiscale_mel_loss=use_multiscale_mel,
                 full_msd=use_full_msd,
+                speaker_cond_lr_boost=use_speaker_cond_lr_boost,
             )
             gr.Info(message)
             return training_ui_state(args[0])
@@ -1400,6 +1410,7 @@ def rvc_train_tab():
                     v3_discriminator,
                     multiscale_mel_loss,
                     full_msd,
+                    speaker_cond_lr_boost,
                 ],
                 outputs=training_outputs,
             ).then(**wake_training_timer)

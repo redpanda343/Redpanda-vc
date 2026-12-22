@@ -671,6 +671,7 @@ def _build_train_command(
     v3_discriminator: bool = False,
     multiscale_mel_loss: bool = False,
     full_msd: bool = False,
+    speaker_cond_lr_boost: bool = False,
 ):
     if version not in {"v1", "v2"}:
         raise ValueError(f"Unsupported RVC version: {version}")
@@ -774,6 +775,7 @@ def _build_train_command(
         ("--v3-discriminator", v3_discriminator),
         ("--full-msd", full_msd),
         ("--multiscale-mel-loss", multiscale_mel_loss),
+        ("--speaker-cond-lr-boost", speaker_cond_lr_boost),
     ):
         if enabled:
             command.append(flag)
@@ -824,6 +826,7 @@ def run_train_script(
     v3_discriminator: bool = False,
     multiscale_mel_loss: bool = False,
     full_msd: bool = False,
+    speaker_cond_lr_boost: bool = False,
 ):
     command = _build_train_command(
         model_name,
@@ -867,6 +870,7 @@ def run_train_script(
         v3_discriminator=v3_discriminator,
         multiscale_mel_loss=multiscale_mel_loss,
         full_msd=full_msd,
+        speaker_cond_lr_boost=speaker_cond_lr_boost,
     )
     result = subprocess.run(command)
     if result.returncode != 0:
@@ -937,6 +941,7 @@ def start_train_script(
     v3_discriminator: bool = False,
     multiscale_mel_loss: bool = False,
     full_msd: bool = False,
+    speaker_cond_lr_boost: bool = False,
 ):
     command = _build_train_command(
         model_name,
@@ -980,6 +985,7 @@ def start_train_script(
         v3_discriminator=v3_discriminator,
         multiscale_mel_loss=multiscale_mel_loss,
         full_msd=full_msd,
+        speaker_cond_lr_boost=speaker_cond_lr_boost,
     )
 
     on_success = None
@@ -1718,6 +1724,12 @@ def extract(**kwargs):
     default=False,
     help="Use multi-scale mel spectrogram loss instead of single-scale mel L1 loss.",
 )
+@click.option(
+    "--speaker-cond-lr-boost",
+    is_flag=True,
+    default=False,
+    help="Apply a decaying LR boost to emb_g and speaker conditioning layers during multi-speaker training.",
+)
 def train(**kwargs):
     """Train an RVC model."""
     result = run_train_script(
@@ -1762,6 +1774,7 @@ def train(**kwargs):
         v3_discriminator=kwargs["v3_discriminator"],
         full_msd=kwargs["full_msd"],
         multiscale_mel_loss=kwargs["multiscale_mel_loss"],
+        speaker_cond_lr_boost=kwargs["speaker_cond_lr_boost"],
     )
     click.echo(result)
 
