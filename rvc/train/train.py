@@ -731,16 +731,16 @@ def msd0_r1_penalty(disc, real_audio):
         return None
     scale_pool = getattr(disc, "scale_pool", None)
     with torch.amp.autocast(device_type=real_audio.device.type, enabled=False):
-        x_in = real_audio.detach().float().requires_grad_(True)
-        x_scale = x_in
+        x_scale = real_audio.detach().float()
         penalties = []
         for idx, sub in enumerate(scale_subs):
             if idx > 0 and scale_pool is not None:
                 x_scale = scale_pool(x_scale)
-            score, _ = sub(x_scale)
+            x_branch = x_scale.detach().requires_grad_(True)
+            score, _ = sub(x_branch)
             grad_x = torch.autograd.grad(
                 outputs=score.float().sum(),
-                inputs=x_in,
+                inputs=x_branch,
                 create_graph=True,
                 only_inputs=True,
             )[0]
