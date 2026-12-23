@@ -1812,6 +1812,19 @@ class Trainer:
                         f"Incompatible pretrained speaker embedding {tuple(saved.shape)} "
                         f"for {tuple(fresh.shape)}."
                     )
+                if fresh.shape[0] == 1 and saved.shape[0] > 0:
+                    saved_f = saved.detach().float()
+                    row_norms = saved_f.norm(dim=1)
+                    finite_norms = row_norms[torch.isfinite(row_norms) & (row_norms > 0)]
+                    mean_vec = saved_f.mean(dim=0, keepdim=True)
+                    mean_norm = mean_vec.norm(dim=1, keepdim=True)
+                    if (
+                        finite_norms.numel() > 0
+                        and torch.isfinite(mean_norm).all()
+                        and mean_norm.item() > 1e-6
+                    ):
+                        target_norm = finite_norms.median()
+                        fresh = (mean_vec * (target_norm / mean_norm)).to(dtype=fresh.dtype)
                 ckpt["emb_g.weight"] = fresh
             target.load_state_dict(ckpt)
             del ckpt

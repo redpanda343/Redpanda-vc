@@ -71,6 +71,50 @@ class PretrainedSpeakerEmbeddingTests(unittest.TestCase):
                 self.assertTrue(torch.equal(target.emb_g.weight, fresh_emb))
                 self.assertFalse(torch.allclose(target.emb_g.weight, torch.full_like(fresh_emb, 9.0)))
 
+    def test_load_pretrained_single_speaker_uses_norm_matched_pretrained_mean(self):
+        trainer = self._trainer()
+        torch.manual_seed(7)
+        pretrained = _DummyGenerator(129, 16)
+        with torch.no_grad():
+            # Give pretrained speakers a clear non-zero centroid and varied norms.
+            base = torch.randn(129, 16) + 0.5
+            scales = torch.linspace(12.0, 20.0, 129).unsqueeze(1)
+            pretrained.emb_g.weight.copy_(base / base.norm(dim=1, keepdim=True) * scales)
+
+        torch.manual_seed(8)
+        target = _DummyGenerator(1, 16)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pretrained_G.pth"
+            torch.save({"model": pretrained.state_dict()}, path)
+            trainer.load_pretrained(target, str(path), "G", match_speakers=True)
+
+        saved = pretrained.emb_g.weight.detach().float()
+        expected_dir = saved.mean(dim=0, keepdim=True)
+        expected_dir = expected_dir / expected_dir.norm(dim=1, keepdim=True)
+        expected_norm = saved.norm(dim=1).median().item()
+        actual = target.emb_g.weight.detach().float()
+        self.assertAlmostEqual(actual.norm().item(), expected_norm, places=4)
+        cos = torch.nn.functional.cosine_similarity(actual, expected_dir).item()
+        self.assertAlmostEqual(cos, 1.0, places=5)
+
+    def test_load_pretrained_single_speaker_falls_back_to_fresh_on_zero_mean(self):
+        trainer = self._trainer()
+        pretrained = _DummyGenerator(2, 16)
+        with torch.no_grad():
+            row = torch.ones(16)
+            pretrained.emb_g.weight[0].copy_(row)
+            pretrained.emb_g.weight[1].copy_(-row)
+
+        torch.manual_seed(9)
+        target = _DummyGenerator(1, 16)
+        fresh_emb = target.emb_g.weight.detach().clone()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pretrained_zero_mean_G.pth"
+            torch.save({"model": pretrained.state_dict()}, path)
+            trainer.load_pretrained(target, str(path), "G", match_speakers=True)
+
+        self.assertTrue(torch.equal(target.emb_g.weight, fresh_emb))
+
     def test_load_pretrained_rejects_mismatched_gin_channels(self):
         trainer = self._trainer()
         pretrained = _DummyGenerator(1260, 32)
