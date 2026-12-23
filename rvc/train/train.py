@@ -722,23 +722,30 @@ def jitter_discriminator_pair(
 
 
 def msd0_r1_penalty(disc, real_audio):
-    """Compute length- and batch-invariant R1 gradient penalty on the full-rate scale branch (MSD-0)."""
+    """Compute length- and batch-invariant R1 gradient penalty on all MSD scale branches."""
     subs = getattr(disc, "discriminators", None)
     if not subs:
         return None
-    d0 = subs[0]
-    if d0.__class__.__name__ != "DiscriminatorS":
+    scale_subs = [s for s in subs if s.__class__.__name__ == "DiscriminatorS"]
+    if not scale_subs:
         return None
+    scale_pool = getattr(disc, "scale_pool", None)
     with torch.amp.autocast(device_type=real_audio.device.type, enabled=False):
         x_in = real_audio.detach().float().requires_grad_(True)
-        score, _ = d0(x_in)
-        grad_x = torch.autograd.grad(
-            outputs=score.float().sum(),
-            inputs=x_in,
-            create_graph=True,
-            only_inputs=True,
-        )[0]
-        return grad_x.pow(2).mean()
+        x_scale = x_in
+        penalties = []
+        for idx, sub in enumerate(scale_subs):
+            if idx > 0 and scale_pool is not None:
+                x_scale = scale_pool(x_scale)
+            score, _ = sub(x_scale)
+            grad_x = torch.autograd.grad(
+                outputs=score.float().sum(),
+                inputs=x_in,
+                create_graph=True,
+                only_inputs=True,
+            )[0]
+            penalties.append(grad_x.pow(2).mean())
+        return sum(penalties)
 
 
 def upsample_anti_imaging_loss(generator):

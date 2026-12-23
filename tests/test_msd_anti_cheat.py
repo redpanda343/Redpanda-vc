@@ -90,11 +90,13 @@ class MSDAntiCheatTests(unittest.TestCase):
         for full_msd in (False, True):
             with self.subTest(full_msd=full_msd):
                 disc = MultiPeriodDiscriminator(version="v3", full_msd=full_msd)
-                # Slightly boost weight_g so initial R1 is cleanly non-zero and measurable.
+                # Slightly boost weight_g on all MSD branches so initial R1 is cleanly non-zero.
+                scale_count = disc.num_scales
                 with torch.no_grad():
-                    for p in disc.discriminators[0].parameters():
-                        if p.ndim >= 2:
-                            p.mul_(2.0)
+                    for sub in disc.discriminators[:scale_count]:
+                        for p in sub.parameters():
+                            if p.ndim >= 2:
+                                p.mul_(2.0)
 
                 x_short = torch.randn(1, 1, 4096) * 0.2
                 r1_short = msd0_r1_penalty(disc, x_short)
@@ -104,11 +106,12 @@ class MSDAntiCheatTests(unittest.TestCase):
 
                 disc.zero_grad(set_to_none=True)
                 r1_short.backward()
-                d0_grads = [p.grad for p in disc.discriminators[0].parameters() if p.grad is not None]
-                self.assertGreater(len(d0_grads), 0)
-                self.assertTrue(all(torch.isfinite(g).all() for g in d0_grads))
-                self.assertGreater(sum(g.abs().sum().item() for g in d0_grads), 0.0)
-                for other in disc.discriminators[1:]:
+                for sub in disc.discriminators[:scale_count]:
+                    s_grads = [p.grad for p in sub.parameters() if p.grad is not None]
+                    self.assertGreater(len(s_grads), 0)
+                    self.assertTrue(all(torch.isfinite(g).all() for g in s_grads))
+                    self.assertGreater(sum(g.abs().sum().item() for g in s_grads), 0.0)
+                for other in disc.discriminators[scale_count:]:
                     for p in other.parameters():
                         self.assertIsNone(p.grad)
 
