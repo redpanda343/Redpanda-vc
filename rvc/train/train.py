@@ -749,20 +749,34 @@ def msd0_r1_penalty(disc, real_audio):
 
 
 def upsample_anti_imaging_loss(generator):
-    """Penalize even/odd tap imbalance on all stride-2 even-kernel ConvTranspose1d upsamplers."""
+    """Penalize polyphase tap imbalance on all stride-S ConvTranspose1d upsamplers (K % S == 0).
+
+    For S=2, 4 * mean_r((p_r - mean_p)^2) equals (p_0 - p_1)^2 exactly.
+    For S>2 (e.g. stride 5 / 11 at 22 kHz), normalizing by S prevents DC/bias from
+    leaking into carrier combs (such as 9900 Hz = 9 * 1100 Hz) while keeping scale gentle.
+    """
     dec = getattr(generator, "dec", None)
     ups = getattr(dec, "ups", None)
     if not ups:
         return None
     losses = []
     for up in ups:
-        if getattr(up, "stride", None) != (2,):
+        stride_tuple = getattr(up, "stride", None)
+        if not stride_tuple or len(stride_tuple) != 1:
+            continue
+        stride = int(stride_tuple[0])
+        if stride < 2:
             continue
         weight = up.weight.float()
-        if weight.ndim != 3 or weight.size(-1) % 2 != 0:
+        if weight.ndim != 3 or weight.size(-1) % stride != 0:
             continue
-        diff = weight[..., 0::2].sum(dim=-1) - weight[..., 1::2].sum(dim=-1)
-        losses.append(diff.pow(2).sum() / (weight.pow(2).sum() + 1e-12))
+        # Reshape [Cin, Cout, K] -> [Cin, Cout, K // S, S] and sum over taps per phase.
+        phases = weight.view(
+            weight.size(0), weight.size(1), weight.size(2) // stride, stride
+        ).sum(dim=2)
+        mean_phase = phases.mean(dim=-1, keepdim=True)
+        poly_var = 4.0 * (phases - mean_phase).pow(2).mean(dim=-1).sum()
+        losses.append(poly_var / (weight.pow(2).sum() + 1e-12))
     if not losses:
         return None
     return sum(losses)
