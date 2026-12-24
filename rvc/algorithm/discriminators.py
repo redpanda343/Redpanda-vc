@@ -158,9 +158,9 @@ class DiscriminatorS(torch.nn.Module):
         x = _remove_dc(x)
         fmap = []
         for idx, conv in enumerate(self.convs):
-            if idx == 0:
-                # Keep the full-resolution input conv in FP32 under autocast so
-                # quiet or silent clips cannot overflow its bias gradients in FP16.
+            if idx <= 1:
+                # Keep the first two convs in FP32 under autocast so quiet/silent
+                # clips and MSD-2 convs.1 bias grads cannot overflow in FP16.
                 with torch.amp.autocast(x.device.type, enabled=False):
                     x = self.lrelu(conv(x.to(conv.weight.dtype)))
             else:
@@ -302,21 +302,17 @@ class DiscriminatorR(torch.nn.Module):
     def forward(self, x):
         fmap = []
 
-        x = self.spectrogram(x).unsqueeze(1)
+        # spectrogram() already outputs FP32, and DiscriminatorR is tiny (~94k params
+        # per branch, eager). Run the full MRD branch in FP32 under autocast so
+        # quiet/silent STFT frames cannot overflow convs.0/convs.1+ bias grads in FP16.
+        with torch.amp.autocast(x.device.type, enabled=False):
+            x = self.spectrogram(x).unsqueeze(1).to(self.convs[0].weight.dtype)
 
-        for idx, layer in enumerate(self.convs):
-            if idx == 0:
-                # spectrogram() already outputs FP32; keep the 1->32 input conv in FP32
-                # under autocast so quiet/silent STFT frames do not overflow bias grads.
-                with torch.amp.autocast(x.device.type, enabled=False):
-                    x = F.leaky_relu(
-                        layer(x.to(layer.weight.dtype)), self.lrelu_slope, inplace=True
-                    )
-            else:
+            for layer in self.convs:
                 x = F.leaky_relu(layer(x), self.lrelu_slope, inplace=True)
+                fmap.append(x)
+            x = self.conv_post(x)
             fmap.append(x)
-        x = self.conv_post(x)
-        fmap.append(x)
 
         return torch.flatten(x, 1, -1), fmap
 

@@ -226,20 +226,29 @@ class FP16StabilityTests(unittest.TestCase):
         try:
             for disc in (
                 DiscriminatorS().to(device),
+                DiscriminatorS(full_msd=True).to(device),
                 DiscriminatorP(2).to(device),
                 DiscriminatorR([512, 50, 240]).to(device),
             ):
                 disc.train()
                 disc.zero_grad(set_to_none=True)
                 with torch.amp.autocast("cuda", dtype=torch.float16):
-                    _, fmap = disc(silence)
+                    out, fmap = disc(silence)
                 self.assertEqual(fmap[0].dtype, torch.float32)
+                if isinstance(disc, DiscriminatorS):
+                    self.assertEqual(fmap[1].dtype, torch.float32)
+                if isinstance(disc, DiscriminatorR):
+                    self.assertEqual(out.dtype, torch.float32)
+                    self.assertTrue(all(f.dtype == torch.float32 for f in fmap))
+
                 # Large coherent gradient (> FP16 max 65504 after spatial reduction) must
-                # stay finite on convs[0].bias instead of overflowing to inf.
-                grad_out = torch.full_like(fmap[0], 100.0)
-                fmap[0].backward(grad_out)
+                # stay finite on convs[0].bias (and convs[1].bias on MSD/MRD).
+                target_idx = 1 if isinstance(disc, (DiscriminatorS, DiscriminatorR)) else 0
+                grad_out = torch.full_like(fmap[target_idx], 100.0)
+                fmap[target_idx].backward(grad_out)
                 self.assertTrue(torch.isfinite(disc.convs[0].bias.grad).all())
-                self.assertGreater(disc.convs[0].bias.grad.abs().max().item(), 65504.0)
+                self.assertTrue(torch.isfinite(disc.convs[target_idx].bias.grad).all())
+                self.assertGreater(disc.convs[target_idx].bias.grad.abs().max().item(), 65504.0)
 
                 # Pure .half() eval without autocast must also succeed.
                 disc_half = disc.half().eval()
@@ -249,6 +258,33 @@ class FP16StabilityTests(unittest.TestCase):
                 self.assertTrue(torch.isfinite(out_half).all())
         finally:
             torch.backends.cudnn.enabled = prev_cudnn
+
+    def test_discriminators_fp32_guard_under_cpu_autocast(self):
+        torch.manual_seed(0)
+        silence = torch.zeros(1, 1, 4096)
+
+        for disc in (
+            DiscriminatorS(),
+            DiscriminatorS(full_msd=True),
+            DiscriminatorR([512, 50, 240]),
+        ):
+            disc.train()
+            disc.zero_grad(set_to_none=True)
+            with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+                out, fmap = disc(silence)
+            self.assertEqual(fmap[0].dtype, torch.float32)
+            self.assertEqual(fmap[1].dtype, torch.float32)
+            if isinstance(disc, DiscriminatorS):
+                # Deeper MSD convs still participate in autocast.
+                self.assertEqual(fmap[2].dtype, torch.bfloat16)
+            else:
+                # Full MRD branch stays in FP32.
+                self.assertEqual(out.dtype, torch.float32)
+                self.assertTrue(all(f.dtype == torch.float32 for f in fmap))
+
+            out.float().mean().backward()
+            self.assertTrue(torch.isfinite(disc.convs[0].bias.grad).all())
+            self.assertTrue(torch.isfinite(disc.convs[1].bias.grad).all())
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for FP16 resume tests")
     def test_fp16_resume_scaler_validation_floor_and_reset_optimizer(self):
