@@ -1,5 +1,3 @@
-import math
-
 import torch
 import torch.utils.data
 from librosa.filters import mel as librosa_mel_fn
@@ -113,74 +111,24 @@ def compute_window_length(n_mels: int, sample_rate: int):
     return 2 ** (window_length.bit_length() - 1)
 
 
-def _slaney_mel_center_freqs(
-    n_mels: int, sample_rate: int, device: torch.device
-) -> torch.Tensor:
-    f_sp = 200.0 / 3.0
-    min_log_hz = 1000.0
-    min_log_mel = 15.0
-    logstep = math.log(6.4) / 27.0
-    max_mel = min_log_mel + math.log((sample_rate / 2.0) / min_log_hz) / logstep
-    m_pts = torch.linspace(
-        0.0, max_mel, n_mels + 2, device=device, dtype=torch.float32
-    )[1:-1]
-    return torch.where(
-        m_pts >= min_log_mel,
-        min_log_hz * torch.exp(logstep * (m_pts - min_log_mel)),
-        m_pts * f_sp,
-    )
-
-
 class MultiScaleMelSpectrogramLoss(torch.nn.Module):
 
     def __init__(
         self,
         sample_rate: int = 24000,
-        n_mels: list[int] | None = None,
-        window_lengths: list[int] | None = None,
+        n_mels: list[int] = [5, 10, 20, 40, 80, 160, 320],  # , 480],
+        window_lengths: list[int] = [32, 64, 128, 256, 512, 1024, 2048],  # , 4096],
         loss_fn=torch.nn.L1Loss(),
-        scale_weights: list[float] | None = None,
-        hf_tilt: float | None = None,
     ):
         super().__init__()
         self.sample_rate = sample_rate
         self.loss_fn = loss_fn
         self.log_base = torch.log(torch.tensor(10.0))
+        self.stft_params: list[tuple] = []
         self.hann_window: dict[tuple, torch.Tensor] = {}
         self.mel_banks: dict[tuple, torch.Tensor] = {}
-        self.bin_weights: dict[tuple, torch.Tensor] = {}
 
-        is_22k = sample_rate == 22000
-        if n_mels is None:
-            n_mels = (
-                [10, 20, 40, 80, 160, 320]
-                if is_22k
-                else [5, 10, 20, 40, 80, 160, 320]
-            )
-        if window_lengths is None:
-            window_lengths = (
-                [64, 128, 256, 512, 1024, 2048]
-                if is_22k
-                else [32, 64, 128, 256, 512, 1024, 2048]
-            )
-        if scale_weights is None:
-            if is_22k and len(n_mels) == 6:
-                scale_weights = [0.5, 1.0, 1.5, 1.5, 1.5, 1.0]
-            else:
-                scale_weights = [1.0] * len(n_mels)
-        if hf_tilt is None:
-            hf_tilt = 1.35 if is_22k else 1.0
-
-        if not (len(n_mels) == len(window_lengths) == len(scale_weights)):
-            raise ValueError(
-                "n_mels, window_lengths, and scale_weights must have the same length."
-            )
-
-        self.hf_tilt = float(hf_tilt)
-        self.scale_weights = [float(w) for w in scale_weights]
-        self.stft_params: list[tuple[int, int]] = [
-            (mel, win) for mel, win in zip(n_mels, window_lengths)
-        ]
+        self.stft_params = [(mel, win) for mel, win in zip(n_mels, window_lengths)]
 
     def mel_spectrogram(
         self,
@@ -227,33 +175,14 @@ class MultiScaleMelSpectrogramLoss(torch.nn.Module):
         )  # torch(B, n_mels, stft.frames)
         return mel_spectrogram
 
-    def _get_bin_weights(self, n_mels: int, device: torch.device) -> torch.Tensor:
-        bw_key = (n_mels, device)
-        if bw_key not in self.bin_weights:
-            freqs = _slaney_mel_center_freqs(n_mels, self.sample_rate, device)
-            ramp = torch.clamp((freqs - 3500.0) / (7500.0 - 3500.0), 0.0, 1.0)
-            bw = 1.0 + (self.hf_tilt - 1.0) * ramp
-            bw = bw / bw.mean()
-            self.bin_weights[bw_key] = bw.view(1, n_mels, 1)
-        return self.bin_weights[bw_key]
-
     def forward(
         self, real: torch.Tensor, fake: torch.Tensor
     ):  # real: torch(B, 1, T) , fake: torch(B, 1, T)
         loss = 0.0
-        use_tilt_l1 = self.hf_tilt != 1.0 and isinstance(self.loss_fn, torch.nn.L1Loss)
-        for (n_mels, win), w_scale in zip(self.stft_params, self.scale_weights):
-            real_mels = self.mel_spectrogram(real, n_mels, win)
-            fake_mels = self.mel_spectrogram(fake, n_mels, win)
+        for p in self.stft_params:
+            real_mels = self.mel_spectrogram(real, *p)
+            fake_mels = self.mel_spectrogram(fake, *p)
             real_logmels = torch.log(real_mels.clamp(min=1e-5)) / self.log_base
             fake_logmels = torch.log(fake_mels.clamp(min=1e-5)) / self.log_base
-            if use_tilt_l1:
-                bw = self._get_bin_weights(n_mels, real_logmels.device)
-                scale_loss = ((real_logmels - fake_logmels).abs() * bw).mean()
-            elif self.hf_tilt != 1.0:
-                bw = self._get_bin_weights(n_mels, real_logmels.device)
-                scale_loss = self.loss_fn(real_logmels * bw, fake_logmels * bw)
-            else:
-                scale_loss = self.loss_fn(real_logmels, fake_logmels)
-            loss = loss + w_scale * scale_loss
+            loss += self.loss_fn(real_logmels, fake_logmels)
         return loss

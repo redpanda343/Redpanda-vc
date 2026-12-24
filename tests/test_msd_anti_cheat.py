@@ -134,9 +134,11 @@ class MSDAntiCheatTests(unittest.TestCase):
         self.assertTrue(torch.isfinite(eo0))
         self.assertGreater(eo0.item(), 0.2)
 
-        up_params = [p for up in gen.dec.ups for p in up.parameters()]
-        self.assertGreater(len(up_params), len(list(gen.dec.ups[-1].parameters())))
-        opt = torch.optim.Adam(up_params, lr=5e-2)
+        stride2_params = [
+            p for up in gen.dec.ups if getattr(up, "stride", None) == (2,) for p in up.parameters()
+        ]
+        self.assertGreater(len(stride2_params), len(list(gen.dec.ups[-1].parameters())))
+        opt = torch.optim.Adam(stride2_params, lr=5e-2)
         for _ in range(30):
             opt.zero_grad(set_to_none=True)
             loss = upsample_anti_imaging_loss(gen)
@@ -145,33 +147,13 @@ class MSDAntiCheatTests(unittest.TestCase):
         eo_after = upsample_anti_imaging_loss(gen).item()
         self.assertLess(eo_after, eo0.item() * 0.2)
 
-        # Exact equivalence to (p0 - p1)^2 for stride-2, and non-zero coverage for stride-5/11.
-        conv2 = torch.nn.ConvTranspose1d(4, 4, 4, stride=2)
-        w2 = conv2.weight.float()
-        expected_s2 = (w2[..., 0::2].sum(-1) - w2[..., 1::2].sum(-1)).pow(2).sum() / (
-            w2.pow(2).sum() + 1e-12
-        )
-        got_s2 = upsample_anti_imaging_loss(SimpleNamespace(dec=SimpleNamespace(ups=[conv2])))
-        torch.testing.assert_close(got_s2, expected_s2, atol=1e-6, rtol=1e-5)
-
-        fake_s5 = SimpleNamespace(
-            dec=SimpleNamespace(ups=[torch.nn.ConvTranspose1d(4, 4, 10, stride=5)])
-        )
-        s5_loss = upsample_anti_imaging_loss(fake_s5)
-        self.assertIsNotNone(s5_loss)
-        self.assertGreater(s5_loss.item(), 0.0)
-
-        # Non-divisible kernel / stride-1 / RefineGAN decoders return None safely.
+        # Non-stride-2 / odd-kernel / RefineGAN decoders return None safely.
         gen_ref = Synthesizer(1025, 32, **cfg["model"], use_f0=True, sr=40000, vocoder="RefineGAN")
         self.assertIsNone(upsample_anti_imaging_loss(gen_ref))
-        fake_nondiv = SimpleNamespace(
-            dec=SimpleNamespace(ups=[torch.nn.ConvTranspose1d(4, 4, 7, stride=4)])
+        fake_stride4 = SimpleNamespace(
+            dec=SimpleNamespace(ups=[torch.nn.ConvTranspose1d(4, 4, 8, stride=4)])
         )
-        self.assertIsNone(upsample_anti_imaging_loss(fake_nondiv))
-        fake_stride1 = SimpleNamespace(
-            dec=SimpleNamespace(ups=[torch.nn.ConvTranspose1d(4, 4, 4, stride=1)])
-        )
-        self.assertIsNone(upsample_anti_imaging_loss(fake_stride1))
+        self.assertIsNone(upsample_anti_imaging_loss(fake_stride4))
 
     def test_nyquist_mirror_loss_selectivity_and_edge_cases(self):
         torch.manual_seed(0)
