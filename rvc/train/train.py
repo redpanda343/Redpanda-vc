@@ -751,9 +751,10 @@ def msd0_r1_penalty(disc, real_audio):
 def upsample_anti_imaging_loss(generator):
     """Penalize polyphase tap imbalance on all stride-S ConvTranspose1d upsamplers (K % S == 0).
 
-    For S=2, 4 * mean_r((p_r - mean_p)^2) equals (p_0 - p_1)^2 exactly.
-    For S>2 (e.g. stride 5 / 11 at 22 kHz), normalizing by S prevents DC/bias from
-    leaking into carrier combs (such as 9900 Hz = 9 * 1100 Hz) while keeping scale gentle.
+    For S=2, 2 * sum_r((p_r - mean_p)^2) equals (p_0 - p_1)^2 exactly.
+    For S>2 (e.g. stride 5 / 11 at 22 kHz), summing across all S phases gives enough
+    per-weight pull to clear DC-driven carrier combs (such as 9900 Hz = 9 * 1100 Hz)
+    within a short finetune.
     """
     dec = getattr(generator, "dec", None)
     ups = getattr(dec, "ups", None)
@@ -775,7 +776,7 @@ def upsample_anti_imaging_loss(generator):
             weight.size(0), weight.size(1), weight.size(2) // stride, stride
         ).sum(dim=2)
         mean_phase = phases.mean(dim=-1, keepdim=True)
-        poly_var = 4.0 * (phases - mean_phase).pow(2).mean(dim=-1).sum()
+        poly_var = 2.0 * (phases - mean_phase).pow(2).sum()
         losses.append(poly_var / (weight.pow(2).sum() + 1e-12))
     if not losses:
         return None
