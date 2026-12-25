@@ -859,13 +859,13 @@ def rvc_train_tab():
                     interactive=True,
                 )
                 d_lr_ratio = gr.Slider(
-                    0.1,
+                    0.0,
                     2.0,
-                    1.0,
+                    0.0,
                     step=0.05,
                     label=i18n("Discriminator LR Ratio"),
                     info=i18n(
-                        "Discriminator learning rate relative to the generator. Lower values (e.g. 0.5) help prevent discriminator overpowering at large batch sizes."
+                        "Discriminator learning rate relative to the generator. 0 uses the config default (0.2 for 22k, 1.0 otherwise)."
                     ),
                     interactive=True,
                 )
@@ -1050,7 +1050,7 @@ def rvc_train_tab():
                 ddp_autotune=tune_ddp,
                 nccl_diagnostics=diagnostics,
                 learning_rate=lr_override if lr_override and lr_override > 0 else None,
-                d_lr_ratio=None if d_ratio == 1.0 else d_ratio,
+                d_lr_ratio=d_ratio if d_ratio and d_ratio > 0 else None,
                 grad_clip_norm=clip_norm if clip_norm is not None else 0.0,
                 v3_discriminator=use_v3_disc,
                 multiscale_mel_loss=use_multiscale_mel,

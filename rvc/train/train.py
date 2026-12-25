@@ -1201,7 +1201,10 @@ class Trainer:
                 group["initial_lr"] = new_g_initial
                 group["lr"] = group["lr"] * scale
             if self.args.d_lr_ratio is None:
-                new_d_initial = self.args.learning_rate * d_lr_coeff
+                default_d_ratio = float(
+                    getattr(self.config.train, "d_lr_ratio", d_lr_coeff)
+                )
+                new_d_initial = self.args.learning_rate * default_d_ratio
                 for group in self.optim_d.param_groups:
                     old_initial = group["initial_lr"]
                     scale = new_d_initial / old_initial if old_initial > 0 else 1.0
@@ -1588,7 +1591,8 @@ class Trainer:
             if args.learning_rate is not None
             else config.train.learning_rate
         )
-        d_ratio = args.d_lr_ratio if args.d_lr_ratio is not None else d_lr_coeff
+        default_d_ratio = float(getattr(config.train, "d_lr_ratio", d_lr_coeff))
+        d_ratio = args.d_lr_ratio if args.d_lr_ratio is not None else default_d_ratio
         adam_eps = float(config.train.eps)
         self.optim_g = optimizer(
             build_optimizer_param_groups(
