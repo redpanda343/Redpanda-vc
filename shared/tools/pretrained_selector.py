@@ -14,6 +14,10 @@ def pretrained_selector(vocoder, sample_rate, version="v2"):
         from shared.tools.prerequisites_download import ensure_refinegan_pretrained
 
         return ensure_refinegan_pretrained(int(sample_rate))
+    elif vocoder.lower() == "hifi-gan" and int(sample_rate) == 22000:
+        from shared.tools.prerequisites_download import ensure_hifigan_22k_pretrained
+
+        return ensure_hifigan_22k_pretrained()
     else:
         base_path = os.path.join("models", "pretraineds", f"{vocoder.lower()}")
 

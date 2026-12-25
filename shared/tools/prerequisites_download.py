@@ -32,6 +32,13 @@ pretraineds_hifigan_list = [
             "f0G48k.pth",
         ],
     ),
+    (
+        "pretrained_v2_22k/",
+        [
+            "f0D22k.pth",
+            "f0G22k.pth",
+        ],
+    ),
 ]
 models_list = [
     ("predictors/", ["rmvpe.pt", "rmvpe_rvc.pt"]),
@@ -45,6 +52,7 @@ executables_list = [
 folder_mapping_list = {
     "pretrained_v1/": "models/pretraineds/hifi-gan/v1/",
     "pretrained_v2/": "models/pretraineds/hifi-gan/",
+    "pretrained_v2_22k/": "models/pretraineds/hifi-gan/",
     "refinegan/": "models/pretraineds/refinegan/",
     "embedders/contentvec/": "models/embedders/contentvec/",
     "predictors/": "models/predictors/",
@@ -55,6 +63,9 @@ remote_base_mapping = {
     "pretrained_v1/": (
         "https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/main/pretrained/"
     ),
+    "pretrained_v2_22k/": (
+        "https://huggingface.co/lyery/Legacy_Core_3/resolve/main/"
+    ),
     "FireRedVAD/AED/": (
         "https://huggingface.co/FireRedTeam/FireRedVAD/resolve/"
         f"{FIREREDVAD_REVISION}/AED/"
@@ -63,6 +74,8 @@ remote_base_mapping = {
 
 remote_file_mapping = {
     ("predictors/", "rmvpe_rvc.pt"): "rmvpe.pt",
+    ("pretrained_v2_22k/", "f0D22k.pth"): "D_2333333(4).pth",
+    ("pretrained_v2_22k/", "f0G22k.pth"): "G_latest(1).pth",
 }
 
 archive_mapping = {
@@ -93,6 +106,12 @@ expected_sha256_mapping = {
     ),
     ("FireRedVAD/AED/", "model.pth.tar"): (
         "ad08a4e05b58ca328154e158d24cff57a2fe796ceabb63bb701544c3f7d4f7ad"
+    ),
+    ("pretrained_v2_22k/", "f0D22k.pth"): (
+        "338bfacc5a16938eb7aa68acce90ddd782aa42b4f006f65c794edd1e2946181b"
+    ),
+    ("pretrained_v2_22k/", "f0G22k.pth"): (
+        "896c2341b638c6e0d66293bbeb437849506afde6474c11317cb665fd22ccc883"
     ),
 }
 
@@ -268,6 +287,23 @@ def ensure_refinegan_pretrained(sample_rate):
             unit="iB",
             unit_scale=True,
             desc="Downloading RefineGAN weights",
+        ) as progress:
+            download_mapping_files(mapping, progress)
+    return tuple(os.path.join(folder_mapping_list[remote_folder], file) for file in files)
+
+
+def ensure_hifigan_22k_pretrained():
+    remote_folder = "pretrained_v2_22k/"
+    files = ["f0G22k.pth", "f0D22k.pth"]
+    mapping = [(remote_folder, files)]
+    if _files_need_download(mapping):
+        from tqdm import tqdm
+
+        with tqdm(
+            total=get_file_size_if_missing(mapping),
+            unit="iB",
+            unit_scale=True,
+            desc="Downloading HiFi-GAN 22k weights",
         ) as progress:
             download_mapping_files(mapping, progress)
     return tuple(os.path.join(folder_mapping_list[remote_folder], file) for file in files)
