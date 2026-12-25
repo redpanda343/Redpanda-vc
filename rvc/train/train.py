@@ -45,6 +45,7 @@ from rvc.train.utils import (
     load_checkpoint,
     load_wav_to_torch,
     plot_spectrogram_to_numpy,
+    replace_keys_in_dict,
     save_checkpoint,
     summarize,
 )
@@ -70,6 +71,7 @@ FP16_D_INIT_SCALE = 2048.0
 FP16_G_INIT_SCALE = 512.0
 FP16_MIN_SCALE = 1.0
 FP16_MAX_SCALE = 65536.0
+CONVERT_PRETRAIN_RESET_PREFIXES = ("dec.", "enc_q.pre.", "emb_g.")
 
 # experimental settings
 randomized = True
@@ -281,6 +283,15 @@ def parse_arguments(argv=None):
         action="store_true",
         help="Use the project's default pretrained weights for a fresh run.",
     )
+    parser.add_argument(
+        "--convert-pretrain",
+        action="store_true",
+        help=(
+            "Convert a pretrained generator (e.g. 22 kHz to 32 kHz): keep enc_p, flow, "
+            "enc_q.enc, and enc_q.proj finetuneable while training enc_q.pre, all of dec, "
+            "emb_g, discriminator (D), and optimizers/scalers from scratch."
+        ),
+    )
     parser.add_argument("--vocoder", choices=VOCODERS, default="HiFi-GAN")
     parser.add_argument("--version", choices=("v1", "v2"), default="v2")
     parser.add_argument(
@@ -414,8 +425,15 @@ def parse_arguments(argv=None):
         parser.error("--lr-final-ratio must be above 0 and at most 1.")
     if args.version != "v2":
         parser.error("Only RVC v2 training is supported.")
-    if args.sample_rate != 22000:
-        parser.error("Only 22000 Hz training is supported.")
+    if args.sample_rate not in (22000, 32000):
+        parser.error("Only 22000 and 32000 Hz training are supported.")
+    if args.convert_pretrain:
+        if args.vocoder != "HiFi-GAN":
+            parser.error("--convert-pretrain is only supported for HiFi-GAN.")
+        if not args.default_pretrained and args.pretrained_g in ("", "None"):
+            parser.error("--convert-pretrain requires --default-pretrained or --pretrained-g.")
+        # Discriminator always starts from scratch when converting a pretrain.
+        args.pretrained_d = ""
 
     args.experiment_dir = os.path.join(now_dir, "logs", args.model_name)
     # Defer CUDA device property queries into worker processes so the parent
@@ -1031,7 +1049,10 @@ def main():
         from shared.tools.pretrained_selector import pretrained_selector
 
         args.pretrained_g, args.pretrained_d = pretrained_selector(
-            args.vocoder, args.sample_rate, args.version
+            args.vocoder,
+            args.sample_rate,
+            args.version,
+            convert_pretrain=args.convert_pretrain,
         )
 
     if world_size > 1:
@@ -1392,6 +1413,8 @@ class Trainer:
             options.append("multiscale mel loss")
         if args.speaker_cond_lr_boost and rows > 1:
             options.append("speaker-cond LR boost")
+        if args.convert_pretrain:
+            options.append("convert pretrain")
         if args.torch_compile != "off":
             options.append(f"torch.compile {args.torch_compile}")
         if self.cuda_graphs:
@@ -1520,6 +1543,8 @@ class Trainer:
         from rvc.algorithm.synthesizers import Synthesizer
 
         config, args = self.config, self.args
+        if getattr(args, "convert_pretrain", False) and not last_d:
+            args.pretrained_d = ""
         resolve_discriminator_checkpoint(args, last_d, self.rank)
         if last_g:
             ckpt = torch.load(last_g, map_location="cpu", weights_only=True)
@@ -1550,7 +1575,14 @@ class Trainer:
             checkpointing=args.checkpointing,
             randomized=randomized,
         )
-        if args.vocoder == "HiFi-GAN" and not last_g and args.pretrained_g in ("", "None"):
+        if (
+            args.vocoder == "HiFi-GAN"
+            and not last_g
+            and (
+                args.pretrained_g in ("", "None")
+                or getattr(args, "convert_pretrain", False)
+            )
+        ):
             # A near-zero source gain can suppress F0 and leave a 100 Hz frame-rate buzz.
             # Seed only the gain. The bias keeps its normal initialization and both train.
             torch.nn.init.constant_(net_g.dec.m_source.l_linear.weight, -0.8)
@@ -1564,6 +1596,7 @@ class Trainer:
             checkpointing=args.checkpointing,
             version=args.disc_version,
             full_msd=args.full_msd,
+            sample_rate=config.data.sample_rate,
         ).to(self.device)
         if args.torch_compile != "off":
             if (
@@ -1708,8 +1741,16 @@ class Trainer:
             self.pending_rng = extra.get("rng")
             return epoch, int(start_batch), extra
 
-        self.load_pretrained(self.net_g, self.args.pretrained_g, "G", match_speakers=True)
-        self.load_pretrained(self.net_d, self.args.pretrained_d, "D")
+        convert = bool(getattr(self.args, "convert_pretrain", False))
+        self.load_pretrained(
+            self.net_g,
+            self.args.pretrained_g,
+            "G",
+            match_speakers=True,
+            convert_pretrain=convert,
+        )
+        if not convert:
+            self.load_pretrained(self.net_d, self.args.pretrained_d, "D")
         return 1, 0, {}
 
     def _restore_grad_scaler(self, scaler, state_dict, label, init_scale):
@@ -1813,12 +1854,63 @@ class Trainer:
         if last_g:
             print("Starting the generator EMA from the resumed weights.")
 
-    def load_pretrained(self, net, path, label, match_speakers=False):
+    def load_pretrained(
+        self, net, path, label, match_speakers=False, convert_pretrain=False
+    ):
         if path in ("", "None"):
             return
         target = net.module if hasattr(net, "module") else net
         try:
             ckpt = torch.load(path, map_location="cpu", weights_only=True)["model"]
+            if convert_pretrain:
+                ckpt = replace_keys_in_dict(
+                    replace_keys_in_dict(
+                        ckpt, ".weight_v", ".parametrizations.weight.original1"
+                    ),
+                    ".weight_g",
+                    ".parametrizations.weight.original0",
+                )
+                merged = target.state_dict()
+                loaded_count = 0
+                reset_count = 0
+                missing = []
+                mismatched = []
+                for key, target_tensor in merged.items():
+                    if key.startswith(CONVERT_PRETRAIN_RESET_PREFIXES):
+                        reset_count += 1
+                        continue
+                    if key not in ckpt:
+                        missing.append(key)
+                        continue
+                    saved_tensor = ckpt[key]
+                    if saved_tensor.shape != target_tensor.shape:
+                        mismatched.append(
+                            f"{key}: saved {tuple(saved_tensor.shape)} != expected {tuple(target_tensor.shape)}"
+                        )
+                        continue
+                    merged[key] = saved_tensor.to(
+                        device=target_tensor.device, dtype=target_tensor.dtype
+                    )
+                    loaded_count += 1
+                if missing or mismatched:
+                    details = []
+                    if missing:
+                        details.append(f"missing: {', '.join(missing[:5])}")
+                    if mismatched:
+                        details.append(f"shape mismatch: {', '.join(mismatched[:5])}")
+                    raise ValueError(
+                        f"Cannot convert pretrained {label} '{path}' ({'; '.join(details)})."
+                    )
+                target.load_state_dict(merged, strict=True)
+                if getattr(self, "rank", 0) == 0:
+                    print(
+                        f"Convert Pretrain: loaded {loaded_count} finetuneable {label} tensors "
+                        f"(enc_p, flow, enc_q.enc, enc_q.proj) from {os.path.basename(path)}; "
+                        f"left {reset_count} {label} tensors (enc_q.pre, dec, emb_g), D, "
+                        "optimizers, and GradScalers from scratch."
+                    )
+                del ckpt, merged
+                return
             if match_speakers:
                 if "emb_g.weight" not in ckpt:
                     raise KeyError("The pretrained generator has no speaker embedding.")

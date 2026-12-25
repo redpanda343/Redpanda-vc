@@ -388,7 +388,7 @@ def rvc_train_tab():
                 sampling_rate = gr.Radio(
                     label=i18n("Sampling Rate"),
                     info=i18n("The sampling rate of the audio files."),
-                    choices=["22000"],
+                    choices=["22000", "32000"],
                     value="22000",
                     interactive=True,
                 )
@@ -1005,6 +1005,14 @@ def rvc_train_tab():
                     value=False,
                     interactive=True,
                 )
+                convert_pretrain = gr.Checkbox(
+                    label=i18n("Convert Pretrain"),
+                    info=i18n(
+                        "Convert a pretrained generator (e.g. 22 kHz to 32 kHz): keeps enc_p, flow, enc_q.enc, and enc_q.proj finetuneable while training enc_q.pre, all of dec, emb_g, discriminator (D), and optimizers/scalers from scratch."
+                    ),
+                    value=False,
+                    interactive=True,
+                )
             with gr.Row():
                 with gr.Column(visible=False) as pretrained_custom_settings:
                     with gr.Accordion(i18n("Pretrained Custom Settings")):
@@ -1073,6 +1081,7 @@ def rvc_train_tab():
                 use_multiscale_mel,
                 use_full_msd,
                 use_speaker_cond_lr_boost,
+                use_convert_pretrain,
             ) = args
             message = start_train_script(
                 *arguments,
@@ -1099,6 +1108,7 @@ def rvc_train_tab():
                 multiscale_mel_loss=use_multiscale_mel,
                 full_msd=use_full_msd,
                 speaker_cond_lr_boost=use_speaker_cond_lr_boost,
+                convert_pretrain=bool(arguments[7] and use_convert_pretrain),
             )
             gr.Info(message)
             return training_ui_state(args[0])
@@ -1221,16 +1231,25 @@ def rvc_train_tab():
             def toggle_visible(checkbox):
                 return gr.update(visible=checkbox)
 
-            def toggle_pretrained(pretrained, custom_pretrained):
-                if not custom_pretrained:
-                    return gr.update(visible=pretrained), gr.update(visible=False)
-                else:
-                    return gr.update(visible=pretrained), gr.update(visible=pretrained)
+            def toggle_pretrained(pretrained, custom_pretrained, convert_enabled):
+                show_custom_settings = bool(pretrained and custom_pretrained)
+                keep_convert = bool(pretrained and convert_enabled)
+                return (
+                    gr.update(visible=pretrained),
+                    gr.update(visible=show_custom_settings),
+                    gr.update(visible=pretrained, value=keep_convert),
+                    gr.update(interactive=not keep_convert),
+                )
+
+            def toggle_convert_pretrain(convert_enabled):
+                if convert_enabled:
+                    return gr.update(value=None, interactive=False)
+                return gr.update(interactive=True)
 
             def toggle_version(version):
                 return (
                     gr.update(
-                        choices=["22000"],
+                        choices=["22000", "32000"],
                         value="22000",
                         visible=True,
                     ),
@@ -1251,7 +1270,7 @@ def rvc_train_tab():
                 if vocoder == "HiFi-GAN":
                     return (
                         {
-                            "choices": ["22000"],
+                            "choices": ["22000", "32000"],
                             "__type__": "update",
                             "value": "22000",
                         },
@@ -1262,7 +1281,7 @@ def rvc_train_tab():
                 else:
                     return (
                         {
-                            "choices": ["22000"],
+                            "choices": ["22000", "32000"],
                             "__type__": "update",
                             "value": "22000",
                         },
@@ -1277,6 +1296,12 @@ def rvc_train_tab():
                         gr.update(value=True, interactive=False),
                         gr.update(value=True, interactive=False),
                         gr.update(value=True, interactive=False),
+                    )
+                if str(sr) == "32000":
+                    return (
+                        gr.update(value=True, interactive=True),
+                        gr.update(value=True, interactive=True),
+                        gr.update(value=True, interactive=True),
                     )
                 refinegan = current_vocoder != "HiFi-GAN"
                 return (
@@ -1381,13 +1406,23 @@ def rvc_train_tab():
             )
             pretrained.change(
                 fn=toggle_pretrained,
-                inputs=[pretrained, custom_pretrained],
-                outputs=[custom_pretrained, pretrained_custom_settings],
+                inputs=[pretrained, custom_pretrained, convert_pretrain],
+                outputs=[
+                    custom_pretrained,
+                    pretrained_custom_settings,
+                    convert_pretrain,
+                    d_pretrained_path,
+                ],
             )
             custom_pretrained.change(
                 fn=toggle_visible,
                 inputs=[custom_pretrained],
                 outputs=[pretrained_custom_settings],
+            )
+            convert_pretrain.change(
+                fn=toggle_convert_pretrain,
+                inputs=[convert_pretrain],
+                outputs=[d_pretrained_path],
             )
             refresh_custom_pretaineds_button.click(
                 fn=refresh_custom_pretraineds,
@@ -1458,6 +1493,7 @@ def rvc_train_tab():
                     multiscale_mel_loss,
                     full_msd,
                     speaker_cond_lr_boost,
+                    convert_pretrain,
                 ],
                 outputs=training_outputs,
             ).then(**wake_training_timer)

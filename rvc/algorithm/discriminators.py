@@ -27,6 +27,8 @@ class MultiPeriodDiscriminator(torch.nn.Module):
         version (str): Discriminator architecture version ("v1", "v2", or "v3").
             Defaults to "v2".
         full_msd (bool): Replace the compact scale branch with HiFi-GAN's three scales.
+        sample_rate (int): Audio sample rate in Hz (used to select v3 MRD STFT resolutions).
+            Defaults to 22000.
     """
 
     def __init__(
@@ -34,9 +36,11 @@ class MultiPeriodDiscriminator(torch.nn.Module):
         checkpointing: bool = False,
         version: str = "v2",
         full_msd: bool = False,
+        sample_rate: int = 22000,
     ):
         super().__init__()
 
+        self.sample_rate = int(sample_rate)
         if version == "v1":
             periods = [2, 3, 5, 7, 11, 17]
             resolutions = []
@@ -45,7 +49,10 @@ class MultiPeriodDiscriminator(torch.nn.Module):
             resolutions = []
         elif version == "v3":
             periods = [2, 3, 5, 7, 11]
-            resolutions = [[1024, 120, 600], [2048, 220, 1100], [512, 50, 240]]
+            if self.sample_rate == 32000:
+                resolutions = [[1024, 160, 800], [2048, 320, 1600], [512, 64, 320]]
+            else:
+                resolutions = [[1024, 120, 600], [2048, 220, 1100], [512, 50, 240]]
 
         self.checkpointing = checkpointing
         self._compiled_pairs = None

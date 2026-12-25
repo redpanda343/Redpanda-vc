@@ -672,13 +672,19 @@ def _build_train_command(
     multiscale_mel_loss: bool = False,
     full_msd: bool = False,
     speaker_cond_lr_boost: bool = False,
+    convert_pretrain: bool = False,
 ):
     if version not in {"v1", "v2"}:
         raise ValueError(f"Unsupported RVC version: {version}")
     if version != "v2":
         raise ValueError("Only RVC v2 training is supported.")
-    if int(sample_rate) != 22000:
-        raise ValueError("Only 22000 Hz training is supported.")
+    if int(sample_rate) not in (22000, 32000):
+        raise ValueError("Only 22000 and 32000 Hz training are supported.")
+    if convert_pretrain:
+        if not pretrained:
+            raise ValueError("Convert Pretrain requires Pretrained to be enabled.")
+        if vocoder != "HiFi-GAN":
+            raise ValueError("Convert Pretrain is only supported for HiFi-GAN.")
     expected_feature_dim = 256 if version == "v1" else 768
     model_config_path = os.path.join("logs", model_name, "config.json")
     feature_dim = expected_feature_dim
@@ -703,7 +709,13 @@ def _build_train_command(
             pg = ""
         if pd == "None":
             pd = ""
-        if not pg and not pd:
+        if convert_pretrain:
+            pd = ""
+            if not pg:
+                raise ValueError(
+                    "Convert Pretrain with Custom Pretrained requires a pretrained generator (G) path."
+                )
+        elif not pg and not pd:
             raise ValueError(
                 "Please provide the path to at least a custom pretrained G or D model."
             )
@@ -778,6 +790,7 @@ def _build_train_command(
         ("--full-msd", full_msd or int(sample_rate) == 22000),
         ("--multiscale-mel-loss", multiscale_mel_loss or int(sample_rate) == 22000),
         ("--speaker-cond-lr-boost", speaker_cond_lr_boost),
+        ("--convert-pretrain", convert_pretrain),
     ):
         if enabled:
             command.append(flag)
@@ -829,6 +842,7 @@ def run_train_script(
     multiscale_mel_loss: bool = False,
     full_msd: bool = False,
     speaker_cond_lr_boost: bool = False,
+    convert_pretrain: bool = False,
 ):
     command = _build_train_command(
         model_name,
@@ -873,6 +887,7 @@ def run_train_script(
         multiscale_mel_loss=multiscale_mel_loss,
         full_msd=full_msd,
         speaker_cond_lr_boost=speaker_cond_lr_boost,
+        convert_pretrain=convert_pretrain,
     )
     result = subprocess.run(command)
     if result.returncode != 0:
@@ -944,6 +959,7 @@ def start_train_script(
     multiscale_mel_loss: bool = False,
     full_msd: bool = False,
     speaker_cond_lr_boost: bool = False,
+    convert_pretrain: bool = False,
 ):
     command = _build_train_command(
         model_name,
@@ -988,6 +1004,7 @@ def start_train_script(
         multiscale_mel_loss=multiscale_mel_loss,
         full_msd=full_msd,
         speaker_cond_lr_boost=speaker_cond_lr_boost,
+        convert_pretrain=convert_pretrain,
     )
 
     on_success = None
@@ -1327,7 +1344,7 @@ def batch_infer(**kwargs):
 @click.option(
     "--sample-rate",
     required=True,
-    type=click.Choice(["22000"]),
+    type=click.Choice(["22000", "32000"]),
     help="Target sampling rate.",
 )
 @click.option(
@@ -1484,7 +1501,7 @@ def preprocess(**kwargs):
 @click.option(
     "--sample-rate",
     required=True,
-    type=click.Choice(["22000"]),
+    type=click.Choice(["22000", "32000"]),
     help="Target sampling rate.",
 )
 @click.option(
@@ -1568,7 +1585,7 @@ def extract(**kwargs):
 @click.option(
     "--sample-rate",
     required=True,
-    type=click.Choice(["22000"]),
+    type=click.Choice(["22000", "32000"]),
     help="Training sampling rate.",
 )
 @click.option(
@@ -1732,6 +1749,16 @@ def extract(**kwargs):
     default=False,
     help="Apply a decaying LR boost to emb_g and speaker conditioning layers during multi-speaker training.",
 )
+@click.option(
+    "--convert-pretrain",
+    is_flag=True,
+    default=False,
+    help=(
+        "Convert a pretrained generator (e.g. 22 kHz to 32 kHz): keep enc_p, flow, "
+        "enc_q.enc, and enc_q.proj finetuneable while training enc_q.pre, all of dec, "
+        "emb_g, discriminator (D), and optimizers/scalers from scratch."
+    ),
+)
 def train(**kwargs):
     """Train an RVC model."""
     result = run_train_script(
@@ -1777,6 +1804,7 @@ def train(**kwargs):
         full_msd=kwargs["full_msd"],
         multiscale_mel_loss=kwargs["multiscale_mel_loss"],
         speaker_cond_lr_boost=kwargs["speaker_cond_lr_boost"],
+        convert_pretrain=kwargs["convert_pretrain"],
     )
     click.echo(result)
 
