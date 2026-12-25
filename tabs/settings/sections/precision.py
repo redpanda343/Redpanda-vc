@@ -34,7 +34,7 @@ def get_precision():
     ) as f:
         config = json.load(f)
 
-    return config["precision"] if "precision" in config else None
+    return config.get("precision", "fp32")
 
 
 def precision_tab():

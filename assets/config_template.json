@@ -5,5 +5,5 @@
   },
   "version": "3.6.4",
   "model_author": "None",
-  "precision": "fp16"
+  "precision": "fp32"
 }
