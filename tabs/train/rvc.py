@@ -1,6 +1,8 @@
 import os
 import shutil
+import stat
 import sys
+import time
 import zipfile
 from multiprocessing import cpu_count
 
@@ -120,8 +122,34 @@ def refresh_models_and_datasets():
     )
 
 
+def _copy_uploaded_file(src, dst, retries=10, delay=0.2):
+    """Copy a Gradio uploaded temp file with retries for transient Windows file locks."""
+    last_err = None
+    for attempt in range(retries):
+        try:
+            if os.path.exists(dst):
+                try:
+                    os.chmod(dst, stat.S_IRUSR | stat.S_IWUSR)
+                except OSError:
+                    pass
+                os.remove(dst)
+            shutil.copyfile(src, dst)
+            return
+        except PermissionError as err:
+            last_err = err
+            try:
+                os.chmod(src, stat.S_IRUSR | stat.S_IWUSR)
+            except OSError:
+                pass
+            if attempt + 1 < retries:
+                time.sleep(min(delay * (1.5**attempt), 1.0))
+    raise last_err
+
+
 # Drop Model
 def save_drop_model(dropbox):
+    if not dropbox:
+        return None
     if ".pth" not in dropbox:
         gr.Info(
             i18n(
@@ -131,9 +159,15 @@ def save_drop_model(dropbox):
     else:
         file_name = os.path.basename(dropbox)
         pretrained_path = os.path.join(pretraineds_custom_path_relative, file_name)
-        if os.path.exists(pretrained_path):
-            os.remove(pretrained_path)
-        shutil.copy(dropbox, pretrained_path)
+        try:
+            _copy_uploaded_file(dropbox, pretrained_path)
+        except PermissionError:
+            gr.Warning(
+                i18n(
+                    "Windows blocked access to the uploaded temp file. Please retry or copy the .pth file directly into models/pretraineds/custom."
+                )
+            )
+            return None
         gr.Info(
             i18n(
                 "Click the refresh button to see the pretrained file in the dropdown menu."
@@ -144,32 +178,40 @@ def save_drop_model(dropbox):
 
 # Drop Dataset
 def save_drop_dataset_audio(dropbox, dataset_name):
+    if not dropbox:
+        return None, gr.update()
     if not dataset_name:
         gr.Info("Please enter a valid dataset name. Please try again.")
-        return None, None
-    else:
-        file_extension = os.path.splitext(dropbox)[1][1:].lower()
-        if file_extension not in sup_audioext:
-            gr.Info("The file you dropped is not a valid audio file. Please try again.")
-        else:
-            dataset_name = format_title(dataset_name)
-            audio_file = format_title(os.path.basename(dropbox))
-            dataset_path = os.path.join(now_dir, "assets", "datasets", dataset_name)
-            if not os.path.exists(dataset_path):
-                os.makedirs(dataset_path)
-            destination_path = os.path.join(dataset_path, audio_file)
-            if os.path.exists(destination_path):
-                os.remove(destination_path)
-            shutil.copy(dropbox, destination_path)
-            gr.Info(
-                i18n(
-                    "The audio file has been successfully added to the dataset. Please click the preprocess button."
-                )
-            )
-            dataset_path = os.path.dirname(destination_path)
-            relative_dataset_path = os.path.relpath(dataset_path, now_dir)
+        return None, gr.update()
 
-            return None, relative_dataset_path
+    file_extension = os.path.splitext(dropbox)[1][1:].lower()
+    if file_extension not in sup_audioext:
+        gr.Info("The file you dropped is not a valid audio file. Please try again.")
+        return None, gr.update()
+
+    dataset_name = format_title(dataset_name)
+    audio_file = format_title(os.path.basename(dropbox))
+    dataset_path = os.path.join(now_dir, "assets", "datasets", dataset_name)
+    os.makedirs(dataset_path, exist_ok=True)
+    destination_path = os.path.join(dataset_path, audio_file)
+    try:
+        _copy_uploaded_file(dropbox, destination_path)
+    except PermissionError:
+        gr.Warning(
+            f"Could not read uploaded temp file (Windows permission/lock error). "
+            f"Please retry or copy the audio directly into {os.path.relpath(dataset_path, now_dir)} and click Refresh."
+        )
+        return None, gr.update()
+
+    gr.Info(
+        i18n(
+            "The audio file has been successfully added to the dataset. Please click the preprocess button."
+        )
+    )
+    relative_dataset_path = os.path.relpath(dataset_path, now_dir)
+    return None, gr.update(
+        choices=sorted(get_datasets_list()), value=relative_dataset_path
+    )
 
 
 # Export
