@@ -1229,8 +1229,9 @@ def rvc_train_tab():
                             "__type__": "update",
                             "value": "40000",
                         },
-                        gr.update(value=False),
-                        gr.update(value=False),
+                        gr.update(value=False, interactive=True),
+                        gr.update(value=False, interactive=True),
+                        gr.update(value=False, interactive=True),
                     )
                 else:
                     return (
@@ -1239,9 +1240,24 @@ def rvc_train_tab():
                             "__type__": "update",
                             "value": "32000",
                         },
-                        gr.update(value=True),
-                        gr.update(value=True),
+                        gr.update(value=True, interactive=True),
+                        gr.update(value=True, interactive=True),
+                        gr.update(value=False, interactive=True),
                     )
+
+            def toggle_sample_rate(sr, current_vocoder):
+                if str(sr) == "22000":
+                    return (
+                        gr.update(value=True, interactive=False),
+                        gr.update(value=True, interactive=False),
+                        gr.update(value=True, interactive=False),
+                    )
+                refinegan = current_vocoder != "HiFi-GAN"
+                return (
+                    gr.update(value=refinegan, interactive=True),
+                    gr.update(value=refinegan, interactive=True),
+                    gr.update(value=False, interactive=True),
+                )
 
             def update_slider_visibility(noise_reduction):
                 return gr.update(visible=noise_reduction)
@@ -1315,7 +1331,12 @@ def rvc_train_tab():
             vocoder.change(
                 fn=toggle_vocoder,
                 inputs=[vocoder],
-                outputs=[sampling_rate, v3_discriminator, multiscale_mel_loss],
+                outputs=[sampling_rate, v3_discriminator, multiscale_mel_loss, full_msd],
+            )
+            sampling_rate.change(
+                fn=toggle_sample_rate,
+                inputs=[sampling_rate, vocoder],
+                outputs=[v3_discriminator, multiscale_mel_loss, full_msd],
             )
             refresh.click(
                 fn=refresh_models_and_datasets,

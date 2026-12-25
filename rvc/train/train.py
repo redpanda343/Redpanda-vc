@@ -422,6 +422,10 @@ def parse_arguments(argv=None):
     args.train_dtype = torch.float32
     args.export_dtype = torch.float32
     args.reduce_dtype = torch.float32
+    if args.sample_rate == 22000:
+        args.full_msd = True
+        args.multiscale_mel_loss = True
+        args.v3_discriminator = True
     args.disc_version = "v3" if args.v3_discriminator else args.version
     return args
 

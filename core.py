@@ -772,9 +772,9 @@ def _build_train_command(
         ("--allow-tf32", allow_tf32),
         ("--ddp-autotune", ddp_autotune),
         ("--nccl-diagnostics", nccl_diagnostics),
-        ("--v3-discriminator", v3_discriminator),
-        ("--full-msd", full_msd),
-        ("--multiscale-mel-loss", multiscale_mel_loss),
+        ("--v3-discriminator", v3_discriminator or int(sample_rate) == 22000),
+        ("--full-msd", full_msd or int(sample_rate) == 22000),
+        ("--multiscale-mel-loss", multiscale_mel_loss or int(sample_rate) == 22000),
         ("--speaker-cond-lr-boost", speaker_cond_lr_boost),
     ):
         if enabled:
