@@ -543,7 +543,7 @@ def run_extract_script(
     gpu: int,
     sample_rate: int,
     embedder_model: str,
-    include_mutes: int = 2,
+    include_mutes: int = 0,
     version: str = "v2",
 ):
     if version not in {"v1", "v2"}:
@@ -567,7 +567,7 @@ def run_extract_script(
                 gpu,
                 sample_rate,
                 embedder_model,
-                include_mutes,
+                0,
                 version,
             ],
         ),

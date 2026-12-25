@@ -655,14 +655,15 @@ def rvc_train_tab():
         include_mutes = gr.Slider(
             0,
             10,
-            2,
+            0,
             step=1,
             label=i18n("Silent training files"),
             info=i18n(
                 "Adding several silent files to the training set enables the model to handle pure silence in inferred audio files. 2 is fine for 5-10 minute datasets"
             ),
-            value=True,
-            interactive=True,
+            value=0,
+            interactive=False,
+            visible=False,
         )
         extract_output_info = gr.Textbox(
             label=i18n("Output Information"),

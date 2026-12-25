@@ -693,7 +693,7 @@ if __name__ == "__main__":
     gpus = sys.argv[4]
     sample_rate = sys.argv[5]
     embedder_model = sys.argv[6]
-    include_mutes = int(sys.argv[7]) if len(sys.argv) > 7 else 2
+    include_mutes = 0
     version = sys.argv[8] if len(sys.argv) > 8 else "v2"
 
     wav_path = os.path.join(exp_dir, "sliced_audios")

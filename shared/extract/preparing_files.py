@@ -41,7 +41,7 @@ def generate_config(sample_rate: int, model_path: str, version: str = "v2"):
         json.dump(config, config_file, indent=4)
 
 
-def generate_filelist(model_path: str, sample_rate: int, include_mutes: int = 2):
+def generate_filelist(model_path: str, sample_rate: int, include_mutes: int = 0):
     gt_wavs_dir = os.path.join(model_path, "sliced_audios")
     feature_dir = os.path.join(model_path, f"extracted")
 
