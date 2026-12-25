@@ -412,8 +412,12 @@ def parse_arguments(argv=None):
         parser.error("--ema-decay must be at least 0 and below 1.")
     if not 0 < args.lr_final_ratio <= 1:
         parser.error("--lr-final-ratio must be above 0 and at most 1.")
-    if args.version == "v1" and (args.sample_rate != 40000 or args.vocoder != "HiFi-GAN"):
-        parser.error("RVC v1 training requires HiFi-GAN at 40000 Hz.")
+    if args.version != "v2":
+        parser.error("Only RVC v2 training is supported.")
+    if args.sample_rate not in (22000, 24000):
+        parser.error("Supported training sample rates are 22000 and 24000 Hz.")
+    if args.sample_rate == 24000 and args.vocoder != "RefineGAN":
+        parser.error("24000 Hz training requires RefineGAN.")
 
     args.experiment_dir = os.path.join(now_dir, "logs", args.model_name)
     # Defer CUDA device property queries into worker processes so the parent

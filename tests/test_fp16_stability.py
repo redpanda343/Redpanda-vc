@@ -33,7 +33,7 @@ class FP16StabilityTests(unittest.TestCase):
             "rvc.train.train.dist.is_nccl_available", return_value=True
         ), patch("rvc.train.train.torch.cuda.nccl.version", return_value=(2, 18, 0)):
             args = parse_arguments([
-                "--model-name", "fp16_ddp", "--sample-rate", "40000",
+                "--model-name", "fp16_ddp", "--sample-rate", "22000",
                 "--total-steps", "1", "--save-every-steps", "1",
             ])
             args.train_dtype = torch.float16
@@ -149,7 +149,7 @@ class FP16StabilityTests(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for GradScaler tests")
     def test_independent_scalers_skip_detection_and_checkpoint_roundtrip(self):
-        cfg = HParams(**json.loads(Path("rvc/configs/40000.json").read_text()))
+        cfg = HParams(**json.loads(Path("rvc/configs/22000.json").read_text()))
         cfg.model.hidden_channels = cfg.model.inter_channels = 8
         cfg.model.filter_channels = 16
         cfg.model.upsample_initial_channel = 32
@@ -157,7 +157,7 @@ class FP16StabilityTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             args = parse_arguments([
-                "--model-name", "fp16_scaler_test", "--sample-rate", "40000", "--gpus", "0",
+                "--model-name", "fp16_scaler_test", "--sample-rate", "22000", "--gpus", "0",
                 "--total-steps", "5", "--save-every-steps", "5", "--batch-size", "1",
             ])
             args.experiment_dir = Path(tmp)
@@ -288,7 +288,7 @@ class FP16StabilityTests(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for FP16 resume tests")
     def test_fp16_resume_scaler_validation_floor_and_reset_optimizer(self):
-        cfg = HParams(**json.loads(Path("rvc/configs/40000.json").read_text()))
+        cfg = HParams(**json.loads(Path("rvc/configs/22000.json").read_text()))
         cfg.model.hidden_channels = cfg.model.inter_channels = 8
         cfg.model.filter_channels = 16
         cfg.model.upsample_initial_channel = 32
@@ -296,7 +296,7 @@ class FP16StabilityTests(unittest.TestCase):
 
         def build_trainer(tmp_dir, extra_args=()):
             args = parse_arguments([
-                "--model-name", "fp16_resume", "--sample-rate", "40000", "--gpus", "0",
+                "--model-name", "fp16_resume", "--sample-rate", "22000", "--gpus", "0",
                 "--total-steps", "20", "--save-every-steps", "10", "--batch-size", "1",
                 *extra_args,
             ])
@@ -382,7 +382,7 @@ class FP16StabilityTests(unittest.TestCase):
             self.assertTrue(torch.isfinite(p).all())
 
     def test_record_losses_ignores_nonfinite_steps_without_poisoning_window(self):
-        cfg = HParams(**json.loads(Path("rvc/configs/40000.json").read_text()))
+        cfg = HParams(**json.loads(Path("rvc/configs/22000.json").read_text()))
         cfg.model.hidden_channels = cfg.model.inter_channels = 8
         cfg.model.filter_channels = 16
         cfg.model.upsample_initial_channel = 32
@@ -401,7 +401,7 @@ class FP16StabilityTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             args = parse_arguments([
-                "--model-name", "loss_guard", "--sample-rate", "40000", "--gpus", "0",
+                "--model-name", "loss_guard", "--sample-rate", "22000", "--gpus", "0",
                 "--total-steps", "5", "--save-every-steps", "5", "--batch-size", "1",
             ])
             args.experiment_dir = tmp

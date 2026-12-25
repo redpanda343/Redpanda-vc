@@ -338,22 +338,22 @@ def rvc_train_tab():
                 )
                 model_version = gr.Radio(
                     label=i18n("RVC Version"),
-                    choices=["v1", "v2"],
+                    choices=["v2"],
                     value="v2",
-                    interactive=True,
+                    interactive=False,
                 )
             with gr.Column():
                 sampling_rate = gr.Radio(
                     label=i18n("Sampling Rate"),
                     info=i18n("The sampling rate of the audio files."),
-                    choices=["22000", "32000", "40000", "48000"],
-                    value="32000",
+                    choices=["22000"],
+                    value="22000",
                     interactive=True,
                 )
                 vocoder = gr.Radio(
                     label=i18n("Vocoder"),
                     info=i18n(
-                        "Choose the vocoder for audio synthesis. RVC v1 uses HiFi-GAN at 40 kHz."
+                        "Choose the vocoder for audio synthesis."
                     ),
                     choices=["HiFi-GAN", "RefineGAN"],
                     value="HiFi-GAN",
@@ -721,16 +721,16 @@ def rvc_train_tab():
                         info=i18n(
                             "Use 5 period and 3 multi-resolution STFT discriminators alongside the scale branch. If the default pretrained discriminator is incompatible, it starts from scratch."
                         ),
-                        value=False,
-                        interactive=True,
+                        value=True,
+                        interactive=False,
                     )
                     full_msd = gr.Checkbox(
                         label=i18n("Full HiFi-GAN MSD"),
                         info=i18n(
                             "Replace the compact waveform discriminator with three scales. Uses more VRAM. Incompatible default discriminator weights are skipped. Keep this setting the same when resuming."
                         ),
-                        value=False,
-                        interactive=True,
+                        value=True,
+                        interactive=False,
                     )
                 with gr.Column():
                     cleanup = gr.Checkbox(
@@ -770,8 +770,8 @@ def rvc_train_tab():
                         info=i18n(
                             "Use multi-resolution mel spectrogram loss (windows 32 to 2048) instead of single-scale mel L1 loss."
                         ),
-                        value=False,
-                        interactive=True,
+                        value=True,
+                        interactive=False,
                     )
                     speaker_cond_lr_boost = gr.Checkbox(
                         label=i18n("Speaker Conditioning LR Boost"),
@@ -1185,27 +1185,10 @@ def rvc_train_tab():
                     return gr.update(visible=pretrained), gr.update(visible=pretrained)
 
             def toggle_version(version):
-                if version == "v1":
-                    return (
-                        gr.update(
-                            choices=["40000"], value="40000", visible=False
-                        ),
-                        gr.update(
-                            choices=["HiFi-GAN"],
-                            value="HiFi-GAN",
-                            interactive=False,
-                            visible=False,
-                        ),
-                        gr.update(
-                            choices=["contentvec"],
-                            value="contentvec",
-                            interactive=False,
-                        ),
-                    )
                 return (
                     gr.update(
-                        choices=["22000", "32000", "40000", "48000"],
-                        value="40000",
+                        choices=["22000"],
+                        value="22000",
                         visible=True,
                     ),
                     gr.update(
@@ -1225,20 +1208,20 @@ def rvc_train_tab():
                 if vocoder == "HiFi-GAN":
                     return (
                         {
-                            "choices": ["22000", "32000", "40000", "48000"],
+                            "choices": ["22000"],
                             "__type__": "update",
-                            "value": "40000",
+                            "value": "22000",
                         },
-                        gr.update(value=False, interactive=True),
-                        gr.update(value=False, interactive=True),
-                        gr.update(value=False, interactive=True),
+                        gr.update(value=True, interactive=False),
+                        gr.update(value=True, interactive=False),
+                        gr.update(value=True, interactive=False),
                     )
                 else:
                     return (
                         {
-                            "choices": ["22000", "24000", "32000"],
+                            "choices": ["22000", "24000"],
                             "__type__": "update",
-                            "value": "32000",
+                            "value": "24000",
                         },
                         gr.update(value=True, interactive=True),
                         gr.update(value=True, interactive=True),

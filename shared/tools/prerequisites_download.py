@@ -15,24 +15,6 @@ url_base = "https://huggingface.co/IAHispano/Applio/resolve/main/Resources"
 
 pretraineds_hifigan_list = [
     (
-        "pretrained_v1/",
-        [
-            "f0D40k.pth",
-            "f0G40k.pth",
-        ],
-    ),
-    (
-        "pretrained_v2/",
-        [
-            "f0D32k.pth",
-            "f0D40k.pth",
-            "f0D48k.pth",
-            "f0G32k.pth",
-            "f0G40k.pth",
-            "f0G48k.pth",
-        ],
-    ),
-    (
         "pretrained_v2_22k/",
         [
             "f0D22k.pth",
@@ -50,8 +32,6 @@ executables_list = [
 ]
 
 folder_mapping_list = {
-    "pretrained_v1/": "models/pretraineds/hifi-gan/v1/",
-    "pretrained_v2/": "models/pretraineds/hifi-gan/",
     "pretrained_v2_22k/": "models/pretraineds/hifi-gan/",
     "refinegan/": "models/pretraineds/refinegan/",
     "embedders/contentvec/": "models/embedders/contentvec/",
@@ -60,9 +40,6 @@ folder_mapping_list = {
 }
 
 remote_base_mapping = {
-    "pretrained_v1/": (
-        "https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/main/pretrained/"
-    ),
     "pretrained_v2_22k/": (
         "https://huggingface.co/lyery/Legacy_Core_3/resolve/main/"
     ),

@@ -675,8 +675,10 @@ def _build_train_command(
 ):
     if version not in {"v1", "v2"}:
         raise ValueError(f"Unsupported RVC version: {version}")
-    if version == "v1" and (int(sample_rate) != 40000 or vocoder != "HiFi-GAN"):
-        raise ValueError("RVC v1 training requires HiFi-GAN at 40000 Hz.")
+    if version != "v2":
+        raise ValueError("Only RVC v2 training is supported.")
+    if int(sample_rate) not in (22000, 24000):
+        raise ValueError("Supported training sample rates are 22000 and 24000 Hz.")
     expected_feature_dim = 256 if version == "v1" else 768
     model_config_path = os.path.join("logs", model_name, "config.json")
     feature_dim = expected_feature_dim
@@ -1325,7 +1327,7 @@ def batch_infer(**kwargs):
 @click.option(
     "--sample-rate",
     required=True,
-    type=click.Choice(["22000", "24000", "32000", "40000", "48000"]),
+    type=click.Choice(["22000", "24000"]),
     help="Target sampling rate.",
 )
 @click.option(
@@ -1482,7 +1484,7 @@ def preprocess(**kwargs):
 @click.option(
     "--sample-rate",
     required=True,
-    type=click.Choice(["22000", "24000", "32000", "40000", "48000"]),
+    type=click.Choice(["22000", "24000"]),
     help="Target sampling rate.",
 )
 @click.option(
@@ -1566,7 +1568,7 @@ def extract(**kwargs):
 @click.option(
     "--sample-rate",
     required=True,
-    type=click.Choice(["22000", "24000", "32000", "40000", "48000"]),
+    type=click.Choice(["22000", "24000"]),
     help="Training sampling rate.",
 )
 @click.option(
