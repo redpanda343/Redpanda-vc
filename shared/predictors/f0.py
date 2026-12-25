@@ -16,13 +16,13 @@ class RVCRMVPE:
             device=self.device,
         )
 
-    def get_f0(self, x, filter_radius=0.03, decoder=None, network=None, mel_network=None):
+    def get_f0(self, x, filter_radius=0.08, decoder=None, network=None, mel_network=None):
         return self.model.infer_from_audio(
             x, thred=filter_radius, decoder=decoder, network=network, mel_network=mel_network
         )
 
     def get_f0_batch(
-        self, audios, filter_radius=0.03, max_batch_size=32, max_batch_frames=12288
+        self, audios, filter_radius=0.08, max_batch_size=32, max_batch_frames=12288
     ):
         return self.model.infer_from_audio_batch(
             audios,

@@ -17,7 +17,7 @@ from shared.utils import V1_FEATURE_LAYER, extract_embedding_features
 SUPPORTED_VOCODERS = {"HiFi-GAN", "RefineGAN"}
 SUPPORTED_EMBEDDERS = {"contentvec", "spin-v2"}
 PITCH_PREDICTORS = ("rmvpe", "swift")
-RMVPE_THRESHOLD = 0.03
+RMVPE_THRESHOLD = 0.08
 
 
 def inference_dtype(device, use_fp32=False):

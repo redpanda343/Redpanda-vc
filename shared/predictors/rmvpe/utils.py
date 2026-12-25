@@ -5,7 +5,7 @@ import torch
 from .constants import *
 
 
-def to_local_average_f0(hidden, center=None, thred=0.03):
+def to_local_average_f0(hidden, center=None, thred=0.08):
     idx = torch.arange(N_CLASS, device=hidden.device)[None, None, :]
     idx_cents = idx * 20 + CONST
     if center is None:
@@ -23,7 +23,7 @@ def to_local_average_f0(hidden, center=None, thred=0.03):
     return f0.squeeze(0).cpu().numpy()
 
 
-def to_viterbi_f0(hidden, thred=0.03):
+def to_viterbi_f0(hidden, thred=0.08):
     if not hasattr(to_viterbi_f0, 'transition'):
         xx, yy = np.meshgrid(range(N_CLASS), range(N_CLASS))
         transition = np.maximum(30 - abs(xx - yy), 0)

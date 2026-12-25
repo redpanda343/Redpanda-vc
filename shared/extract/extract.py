@@ -88,7 +88,7 @@ class FeatureInput:
                 p_len = x.shape[0] // self.hop_size
             f0 = self.get_pm(x, p_len)
         elif self.f0_method == "rmvpe":
-            f0 = self.model.get_f0(x, filter_radius=0.03)
+            f0 = self.model.get_f0(x, filter_radius=0.08)
         elif self.f0_method == "swift":
             f0 = self.model.get_f0(
                 x, p_len=p_len, f0_min=self.f0_min, f0_max=self.f0_max
@@ -105,7 +105,7 @@ class FeatureInput:
                 np.asarray(f0).copy()
                 for f0 in self.model.get_f0_batch(
                     audios,
-                    filter_radius=0.03,
+                    filter_radius=0.08,
                     max_batch_size=max_batch_size,
                     max_batch_frames=max_batch_frames,
                 )

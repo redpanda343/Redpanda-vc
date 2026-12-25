@@ -119,7 +119,7 @@ class Pipeline:
                 )
             options = {"mel_network": f0_mel} if f0_mel is not None else {}
             f0 = self.model_rmvpe.get_f0(
-                x, filter_radius=0.03, decoder=f0_decoder, network=f0_network, **options
+                x, filter_radius=0.08, decoder=f0_decoder, network=f0_network, **options
             )
         elif f0_method == "swift":
             if not hasattr(self, "model_swift"):

@@ -483,26 +483,26 @@ class RMVPE0Predictor:
         # print('output', hidden[:, :n_frames].shape)
         return hidden[:, :n_frames]
 
-    def decode(self, hidden, thred=0.03, center=None):
+    def decode(self, hidden, thred=0.08, center=None):
         """
         Decodes hidden representation to F0.
 
         Args:
             hidden (np.ndarray): Hidden representation.
-            thred (float, optional): Threshold for salience. Defaults to 0.03.
+            thred (float, optional): Threshold for salience. Defaults to 0.08.
         """
         cents_pred = self.to_local_average_cents(hidden, thred=thred, center=center)
         f0 = 10 * (2 ** (cents_pred / 1200))
         f0[f0 == 10] = 0
         return f0
 
-    def infer_from_audio(self, audio, thred=0.03, decoder=None, network=None, mel_network=None):
+    def infer_from_audio(self, audio, thred=0.08, decoder=None, network=None, mel_network=None):
         """
         Infers F0 from audio.
 
         Args:
             audio (np.ndarray): Audio signal.
-            thred (float, optional): Threshold for salience. Defaults to 0.03.
+            thred (float, optional): Threshold for salience. Defaults to 0.08.
         """
         audio = torch.as_tensor(audio, device=self.device, dtype=torch.float32).unsqueeze(0)
         with torch.autocast("cuda", enabled=False):
@@ -513,7 +513,7 @@ class RMVPE0Predictor:
         f0 = self.decode(hidden, thred=thred, center=center)
         return f0
 
-    def _decode_hidden_batch(self, hidden, lengths, thred=0.03):
+    def _decode_hidden_batch(self, hidden, lengths, thred=0.08):
         """
         GPU-assisted local-average-cents decode matching `decode()` in float64,
         copying only the 9-bin window around each frame's argmax to CPU instead
@@ -550,7 +550,7 @@ class RMVPE0Predictor:
         return results
 
     def infer_from_audio_batch(
-        self, audios, thred=0.03, max_batch_size=32, max_batch_frames=12288
+        self, audios, thred=0.08, max_batch_size=32, max_batch_frames=12288
     ):
         """
         Batched FP32 pitch extraction mathematically equivalent to calling
@@ -604,7 +604,7 @@ class RMVPE0Predictor:
 
         return outputs
 
-    def to_local_average_cents(self, salience, thred=0.05, center=None):
+    def to_local_average_cents(self, salience, thred=0.08, center=None):
         """
         Converts salience to local average cents.
 

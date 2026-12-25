@@ -49,7 +49,7 @@ class RMVPE:
         hidden = self.model(mel)
         return hidden[:, :n_frames]
 
-    def decode(self, hidden, thred=0.03, use_viterbi=False):
+    def decode(self, hidden, thred=0.08, use_viterbi=False):
         if use_viterbi:
             f0 = to_viterbi_f0(hidden, thred=thred)
         else:
@@ -82,7 +82,7 @@ class RMVPE:
         hidden = (self.model if network is None else network)(mel)
         return hidden[:, :n_frames]
 
-    def infer_from_audio(self, audio, sample_rate=16000, thred=0.03, use_viterbi=False):
+    def infer_from_audio(self, audio, sample_rate=16000, thred=0.08, use_viterbi=False):
         hidden = self.infer_hidden(audio, sample_rate)
         return self.decode(hidden, thred=thred, use_viterbi=use_viterbi)
 

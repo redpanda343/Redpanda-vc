@@ -51,7 +51,7 @@ class F0Extractor:
                 os.path.join("models", "predictors", "rmvpe.pt"),
                 device=config.device,
             )
-            f0 = model_rmvpe.infer_from_audio(self.x, thred=0.03)
+            f0 = model_rmvpe.infer_from_audio(self.x, thred=0.08)
         else:
             raise ValueError(f"Unsupported F0 method: {self.method}")
 
