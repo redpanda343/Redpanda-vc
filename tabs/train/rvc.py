@@ -1219,13 +1219,13 @@ def rvc_train_tab():
                 else:
                     return (
                         {
-                            "choices": ["22000", "24000"],
+                            "choices": ["22000"],
                             "__type__": "update",
-                            "value": "24000",
+                            "value": "22000",
                         },
-                        gr.update(value=True, interactive=True),
-                        gr.update(value=True, interactive=True),
-                        gr.update(value=False, interactive=True),
+                        gr.update(value=True, interactive=False),
+                        gr.update(value=True, interactive=False),
+                        gr.update(value=True, interactive=False),
                     )
 
             def toggle_sample_rate(sr, current_vocoder):

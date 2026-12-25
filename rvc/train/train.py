@@ -414,10 +414,8 @@ def parse_arguments(argv=None):
         parser.error("--lr-final-ratio must be above 0 and at most 1.")
     if args.version != "v2":
         parser.error("Only RVC v2 training is supported.")
-    if args.sample_rate not in (22000, 24000):
-        parser.error("Supported training sample rates are 22000 and 24000 Hz.")
-    if args.sample_rate == 24000 and args.vocoder != "RefineGAN":
-        parser.error("24000 Hz training requires RefineGAN.")
+    if args.sample_rate != 22000:
+        parser.error("Only 22000 Hz training is supported.")
 
     args.experiment_dir = os.path.join(now_dir, "logs", args.model_name)
     # Defer CUDA device property queries into worker processes so the parent
