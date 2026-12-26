@@ -8,6 +8,7 @@ import torch
 from click.testing import CliRunner
 
 from rvc.train.train import (
+    CONVERT_PRETRAIN_EMB_BOOST_MAX,
     SPEAKER_COND_BOOST_MAX,
     SPEAKER_COND_BOOST_STEPS,
     SPEAKER_EMB_BOOST_MIN,
@@ -148,6 +149,29 @@ class PretrainedSpeakerEmbeddingTests(unittest.TestCase):
         )
         self.assertAlmostEqual(
             speaker_cond_lr_multiplier(SPEAKER_COND_BOOST_STEPS * 5, "emb"),
+            SPEAKER_EMB_BOOST_MIN,
+        )
+
+        # Convert Pretrain keeps cond_layer at 1x and boosts emb_g gently from 5x to 3x.
+        self.assertEqual(speaker_cond_lr_multiplier(0, None, convert_pretrain=True), 1.0)
+        for step in (0, mid, SPEAKER_COND_BOOST_STEPS, SPEAKER_COND_BOOST_STEPS * 5):
+            self.assertAlmostEqual(
+                speaker_cond_lr_multiplier(step, "cond", convert_pretrain=True), 1.0
+            )
+        self.assertAlmostEqual(
+            speaker_cond_lr_multiplier(0, "emb", convert_pretrain=True),
+            CONVERT_PRETRAIN_EMB_BOOST_MAX,
+        )
+        self.assertAlmostEqual(
+            speaker_cond_lr_multiplier(mid, "emb", convert_pretrain=True),
+            0.5 * (CONVERT_PRETRAIN_EMB_BOOST_MAX + SPEAKER_EMB_BOOST_MIN),
+        )
+        self.assertAlmostEqual(
+            speaker_cond_lr_multiplier(SPEAKER_COND_BOOST_STEPS, "emb", convert_pretrain=True),
+            SPEAKER_EMB_BOOST_MIN,
+        )
+        self.assertAlmostEqual(
+            speaker_cond_lr_multiplier(SPEAKER_COND_BOOST_STEPS * 5, "emb", convert_pretrain=True),
             SPEAKER_EMB_BOOST_MIN,
         )
 
@@ -295,6 +319,58 @@ class PretrainedSpeakerEmbeddingTests(unittest.TestCase):
                 self.assertEqual(roles, expected_roles)
                 if "emb" in expected_roles:
                     self.assertEqual(trainer.optim_g.param_groups[-1]["weight_decay"], 0.0)
+
+    def test_convert_pretrain_speaker_cond_lr_keeps_cond_at_1x_and_boosts_emb(self):
+        cfg = HParams(**json.loads(Path("rvc/configs/32000.json").read_text()))
+        cfg.model.hidden_channels = cfg.model.inter_channels = 8
+        cfg.model.filter_channels = 16
+        cfg.model.upsample_initial_channel = 32
+        cfg.model.n_layers = 1
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "model_info.json").write_text(
+                json.dumps({"speakers_id": 8}), encoding="utf-8"
+            )
+            args = parse_arguments(
+                [
+                    "--model-name",
+                    "spk_convert_test",
+                    "--sample-rate",
+                    "32000",
+                    "--gpus",
+                    "0",
+                    "--total-steps",
+                    "5",
+                    "--save-every-steps",
+                    "5",
+                    "--batch-size",
+                    "1",
+                    "--convert-pretrain",
+                    "--default-pretrained",
+                    "--speaker-cond-lr-boost",
+                ]
+            )
+            args.experiment_dir = Path(tmp)
+            trainer = Trainer(0, 1, args, cfg, torch.device("cpu"))
+            trainer.build_models(None)
+            for opt in (trainer.optim_g, trainer.optim_d):
+                for group in opt.param_groups:
+                    group.setdefault("initial_lr", group["lr"])
+            trainer.global_step = 0
+            trainer.set_learning_rate(epoch=1)
+            groups = {g.get("lr_role"): g for g in trainer.optim_g.param_groups}
+            base_lr = cfg.train.learning_rate
+            self.assertAlmostEqual(groups["cond"]["lr"], base_lr, places=10)
+            self.assertAlmostEqual(
+                groups["emb"]["lr"], base_lr * CONVERT_PRETRAIN_EMB_BOOST_MAX, places=10
+            )
+            self.assertEqual(groups["emb"]["weight_decay"], 0.0)
+
+            trainer.global_step = SPEAKER_COND_BOOST_STEPS
+            trainer.set_learning_rate(epoch=1)
+            self.assertAlmostEqual(groups["cond"]["lr"], base_lr, places=10)
+            self.assertAlmostEqual(
+                groups["emb"]["lr"], base_lr * SPEAKER_EMB_BOOST_MIN, places=10
+            )
 
 
 if __name__ == "__main__":

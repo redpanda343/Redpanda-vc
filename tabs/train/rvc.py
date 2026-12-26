@@ -819,7 +819,7 @@ def rvc_train_tab():
                     speaker_cond_lr_boost = gr.Checkbox(
                         label=i18n("Speaker Conditioning LR Boost"),
                         info=i18n(
-                            "Multi-speaker only. Applies a cosine-decaying LR boost over 10,000 steps to speaker conditioning layers (10x to 1x) and emb_g (10x to 3x, zero weight decay). Keep enabled when resuming checkpoints trained with this option."
+                            "Multi-speaker only. Applies a cosine-decaying LR boost over 10,000 steps to speaker conditioning layers (10x to 1x; kept at 1x under Convert Pretrain) and emb_g (10x to 3x, or 5x to 3x under Convert Pretrain, zero weight decay). Keep enabled when resuming checkpoints trained with this option."
                         ),
                         value=False,
                         interactive=True,

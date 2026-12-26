@@ -668,17 +668,23 @@ def ddp_reduce_dtype(args, device_ids, capabilities=None):
 SPEAKER_COND_BOOST_MAX = 10.0
 SPEAKER_COND_BOOST_STEPS = 10000
 SPEAKER_EMB_BOOST_MIN = 3.0
+CONVERT_PRETRAIN_EMB_BOOST_MAX = 5.0
 
 
-def speaker_cond_lr_multiplier(step, role):
+def speaker_cond_lr_multiplier(step, role, convert_pretrain=False):
     """Cosine-decay LR boost for multi-speaker emb_g and conditioning projections."""
     if role not in ("cond", "emb"):
         return 1.0
-    floor = SPEAKER_EMB_BOOST_MIN if role == "emb" else 1.0
+    if convert_pretrain:
+        if role == "cond":
+            return 1.0
+        peak = CONVERT_PRETRAIN_EMB_BOOST_MAX
+        floor = SPEAKER_EMB_BOOST_MIN
+    else:
+        peak = SPEAKER_COND_BOOST_MAX
+        floor = SPEAKER_EMB_BOOST_MIN if role == "emb" else 1.0
     progress = min(1.0, max(0, int(step)) / SPEAKER_COND_BOOST_STEPS)
-    return floor + (SPEAKER_COND_BOOST_MAX - floor) * 0.5 * (
-        1.0 + math.cos(math.pi * progress)
-    )
+    return floor + (peak - floor) * 0.5 * (1.0 + math.cos(math.pi * progress))
 
 
 def build_optimizer_param_groups(
@@ -2118,9 +2124,14 @@ class Trainer:
         else:
             factor = self.exponential_factor(epoch, step)
         factor *= self.warmup_ramp(step)
+        convert_pretrain = bool(getattr(self.args, "convert_pretrain", False))
         for optimizer in (self.optim_g, self.optim_d):
             for group in optimizer.param_groups:
-                boost = speaker_cond_lr_multiplier(step, group.get("lr_role"))
+                boost = speaker_cond_lr_multiplier(
+                    step,
+                    group.get("lr_role"),
+                    convert_pretrain=convert_pretrain,
+                )
                 group["lr"] = group["initial_lr"] * factor * boost
 
     def _grads_finite(self, norm):
