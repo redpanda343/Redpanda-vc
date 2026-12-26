@@ -2346,16 +2346,23 @@ class Trainer:
                 generator=self._disc_jitter_rng,
                 intermediates=y_hat_intermediates,
             )
+            sub_shift = int(
+                torch.randint(0, 4, (), generator=self._disc_jitter_rng).item()
+            )
             inter_d_detached = tuple(t.detach() for t in inter_d)
         else:
             wave_d, y_hat_d = jitter_discriminator_pair(
                 wave, y_hat, generator=self._disc_jitter_rng
             )
+            sub_shift = None
             inter_d_detached = None
         with self.autocast():
             if inter_d_detached is not None:
                 real, fake, _, _ = self.net_d(
-                    wave_d, y_hat_d.detach(), y_hat_intermediates=inter_d_detached
+                    wave_d,
+                    y_hat_d.detach(),
+                    y_hat_intermediates=inter_d_detached,
+                    full_rate_shift=sub_shift,
                 )
             else:
                 real, fake, _, _ = self.net_d(wave_d, y_hat_d.detach())
@@ -2386,15 +2393,22 @@ class Trainer:
                 generator=self._disc_jitter_rng,
                 intermediates=y_hat_intermediates,
             )
+            sub_shift = int(
+                torch.randint(0, 4, (), generator=self._disc_jitter_rng).item()
+            )
         else:
             wave_d, y_hat_d = jitter_discriminator_pair(
                 wave, y_hat, generator=self._disc_jitter_rng
             )
+            sub_shift = None
             inter_d = None
         with self.autocast():
             if inter_d is not None:
                 _, fake, fmap_r, fmap_g = self.net_d_for_generator(
-                    wave_d, y_hat_d, y_hat_intermediates=inter_d
+                    wave_d,
+                    y_hat_d,
+                    y_hat_intermediates=inter_d,
+                    full_rate_shift=sub_shift,
                 )
             else:
                 _, fake, fmap_r, fmap_g = self.net_d_for_generator(wave_d, y_hat_d)

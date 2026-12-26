@@ -59,7 +59,8 @@ class PQMFDownsampler(torch.nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_dtype = x.dtype
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
-            x_f32 = F.pad(x.float(), (self.pad, self.pad), mode="constant", value=0.0)
+            pad_mode = "reflect" if x.size(-1) > self.pad else "constant"
+            x_f32 = F.pad(x.float(), (self.pad, self.pad), mode=pad_mode)
             y = F.conv1d(x_f32, self.analysis_filter.float(), stride=self.subbands)
         return y.to(dtype=orig_dtype)
 
@@ -204,9 +205,16 @@ class MultiPeriodDiscriminator(torch.nn.Module):
         else:
             self._compiled_combd_triples = None
 
-    def forward(self, y, y_hat, y_hat_intermediates=None):
+    def forward(self, y, y_hat, y_hat_intermediates=None, full_rate_shift=None):
         y_d_rs, y_d_gs, fmap_rs, fmap_gs = [], [], [], []
-        real, fake = y, y_hat
+        if full_rate_shift is not None and y.size(-1) > 4:
+            shift = int(full_rate_shift)
+            full_len = y.size(-1) - 4
+            y_full = y[..., shift : shift + full_len].contiguous()
+            y_hat_full = y_hat[..., shift : shift + full_len].contiguous()
+        else:
+            y_full, y_hat_full = y, y_hat
+        real, fake = y_full, y_hat_full
         for i, d in enumerate(self.discriminators):
             if self.use_pqmf_scales and 0 < i < self.num_scales:
                 pqmf = self.pqmf_scales[i - 1]
@@ -252,7 +260,7 @@ class MultiPeriodDiscriminator(torch.nn.Module):
             if 0 < i < self.num_scales:
                 real, fake = self.scale_pool(real), self.scale_pool(fake)
             elif i == self.num_scales:
-                real, fake = y, y_hat
+                real, fake = y_full, y_hat_full
             if self._compiled_pairs is not None:
                 y_d_r, y_d_g, fmap_r, fmap_g = self._compiled_pairs[i](real, fake)
             else:
@@ -521,8 +529,9 @@ class DiscriminatorR(torch.nn.Module):
         n_fft, hop_length, win_length = self.resolution
         pad = int((n_fft - hop_length) / 2)
         with torch.autocast(x.device.type, enabled=False):
+            x = _remove_dc(x.float())
             x = F.pad(
-                x.float(),
+                x,
                 (pad, pad),
                 mode="reflect",
             ).squeeze(1)

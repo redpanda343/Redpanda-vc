@@ -155,7 +155,17 @@ class ConvertPretrainTests(unittest.TestCase):
         self.assertIsNotNone(r1)
         self.assertTrue(torch.isfinite(r1))
 
-        # Verify stride-4 aligned jitter for CoMBD intermediates.
+        # Verify DC invariance on 32 kHz Multi-Band DiscriminatorR.
+        dc = torch.tensor([[[0.07]]])
+        mrd0 = mrd_32[0].eval()
+        base_mrd, base_fmaps = mrd0(real)
+        shifted_mrd, shifted_fmaps = mrd0(real + dc)
+        torch.testing.assert_close(shifted_mrd, base_mrd, atol=1e-5, rtol=1e-5)
+        for a, b in zip(shifted_fmaps, base_fmaps, strict=True):
+            torch.testing.assert_close(a, b, atol=1e-5, rtol=1e-5)
+        mrd0.train()
+
+        # Verify stride-4 aligned jitter and sub-4 full_rate_shift for CoMBD.
         gen = torch.Generator(device="cpu").manual_seed(7)
         w_j, f_j, (j_f2, j_f4) = jitter_discriminator_pair(
             real,
@@ -168,6 +178,11 @@ class ConvertPretrainTests(unittest.TestCase):
         self.assertEqual(f_j.size(-1), 12800 - DISC_JITTER_SHIFT)
         self.assertEqual(j_f2.size(-1), (12800 - DISC_JITTER_SHIFT) // 2)
         self.assertEqual(j_f4.size(-1), (12800 - DISC_JITTER_SHIFT) // 4)
+        real_sh, fake_sh, _, _ = disc_32(
+            w_j, f_j, y_hat_intermediates=(j_f2, j_f4), full_rate_shift=3
+        )
+        self.assertEqual(len(real_sh), 13)
+        self.assertEqual(len(fake_sh), 13)
 
     def test_convert_pretrain_loads_finetuneable_and_resets_specified_modules(self):
         cfg22 = _tiny_config(22000)
