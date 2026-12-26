@@ -804,7 +804,8 @@ def msd0_r1_penalty(disc, real_audio):
         for idx, sub in enumerate(scale_subs):
             if idx > 0:
                 if pqmf_scales is not None and idx - 1 < len(pqmf_scales):
-                    x_scale = pqmf_scales[idx - 1](x_raw)
+                    pqmf = pqmf_scales[idx - 1]
+                    x_scale = pqmf.trim_edges(pqmf(x_raw))
                 elif scale_pool is not None:
                     x_scale = scale_pool(x_scale)
             x_branch = x_scale.detach().requires_grad_(True)

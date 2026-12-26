@@ -216,6 +216,32 @@ class ConvertPretrainTests(unittest.TestCase):
         self.assertEqual(len(real_sh), 15)
         self.assertEqual(len(fake_sh), 15)
 
+        # Verify PQMF edge trimming eliminates reflect-padding asymmetry between
+        # cropped real audio (PQMF after crop) and continuous CoMBD intermediates.
+        full_wave = torch.randn(1, 1, 20000)
+        start = 2000  # multiple of 4, far from full_wave borders
+        crop_len = 12800 - DISC_JITTER_SHIFT
+        crop_wave = full_wave[..., start : start + crop_len]
+        for pqmf in disc_32.pqmf_scales:
+            s = pqmf.subbands
+            trimmed_from_crop = pqmf.trim_edges(pqmf(crop_wave))
+            full_pqmf_slice = pqmf(full_wave)[..., start // s : (start + crop_len) // s]
+            trimmed_from_full = pqmf.trim_edges(full_pqmf_slice)
+            torch.testing.assert_close(
+                trimmed_from_crop, trimmed_from_full, atol=1e-6, rtol=0.0
+            )
+        disc_32.eval()
+        p2_cont = disc_32.pqmf_scales[0](full_wave)[..., start // 2 : (start + crop_len) // 2]
+        p4_cont = disc_32.pqmf_scales[1](full_wave)[..., start // 4 : (start + crop_len) // 4]
+        r_crop, f_cont, _, _ = disc_32(
+            crop_wave, crop_wave, y_hat_intermediates=(p2_cont, p4_cont)
+        )
+        # CoMBD-Fs/2 (idx 1 vs 2) and CoMBD-Fs/4 (idx 3 vs 4): cropped-PQMF real and
+        # continuous-PQMF intermediate must score identically.
+        torch.testing.assert_close(r_crop[1], f_cont[2], atol=1e-5, rtol=0.0)
+        torch.testing.assert_close(r_crop[3], f_cont[4], atol=1e-5, rtol=0.0)
+        disc_32.train()
+
     def test_convert_pretrain_loads_finetuneable_and_resets_specified_modules(self):
         cfg22 = _tiny_config(22000)
         cfg22.model.spk_embed_dim = 6

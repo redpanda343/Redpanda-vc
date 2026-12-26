@@ -39,6 +39,7 @@ class PQMFDownsampler(torch.nn.Module):
         self.cutoff_ratio = float(cutoff_ratio)
         self.beta = float(beta)
         self.pad = self.taps // 2
+        self.edge_trim = (self.pad + self.subbands - 1) // self.subbands
 
         # Kaiser-windowed sinc prototype filter (length taps + 1) computed in FP64.
         idx = torch.arange(self.taps + 1, dtype=torch.float64) - 0.5 * self.taps
@@ -61,6 +62,13 @@ class PQMFDownsampler(torch.nn.Module):
             h_b0.to(dtype=torch.float32).view(1, 1, -1),
             persistent=False,
         )
+
+    def trim_edges(self, x: torch.Tensor) -> torch.Tensor:
+        """Drop boundary samples affected by reflect-padding so PQMF crops match continuous audio."""
+        trim = self.edge_trim
+        if trim > 0 and x.size(-1) > 2 * trim:
+            return x[..., trim:-trim].contiguous()
+        return x
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_dtype = x.dtype
@@ -231,9 +239,10 @@ class MultiPeriodDiscriminator(torch.nn.Module):
         for i, d in enumerate(self.discriminators):
             if self.use_pqmf_scales and 0 < i < self.num_scales:
                 pqmf = self.pqmf_scales[i - 1]
-                real_s, fake_s = pqmf(y), pqmf(y_hat)
+                real_s = pqmf.trim_edges(pqmf(y))
+                fake_s = pqmf.trim_edges(pqmf(y_hat))
                 if y_hat_intermediates is not None:
-                    inter_s = y_hat_intermediates[i - 1]
+                    inter_s = pqmf.trim_edges(y_hat_intermediates[i - 1])
                     if self._compiled_combd_triples is not None:
                         y_d_r, y_d_g, y_d_i, fmap_r, fmap_g, fmap_i = (
                             self._compiled_combd_triples[i - 1](
