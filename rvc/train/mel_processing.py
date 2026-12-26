@@ -150,26 +150,26 @@ class MultiScaleMelSpectrogramLoss(torch.nn.Module):
         self.mel_banks: dict[tuple, torch.Tensor] = {}
         self.bin_weights: dict[tuple, torch.Tensor] = {}
 
-        is_22k = sample_rate == 22000
+        use_tuned_defaults = sample_rate in (22000, 32000)
         if n_mels is None:
             n_mels = (
                 [10, 20, 40, 80, 160, 320]
-                if is_22k
+                if use_tuned_defaults
                 else [5, 10, 20, 40, 80, 160, 320]
             )
         if window_lengths is None:
             window_lengths = (
                 [64, 128, 256, 512, 1024, 2048]
-                if is_22k
+                if use_tuned_defaults
                 else [32, 64, 128, 256, 512, 1024, 2048]
             )
         if scale_weights is None:
-            if is_22k and len(n_mels) == 6:
+            if use_tuned_defaults and len(n_mels) == 6:
                 scale_weights = [0.5, 1.0, 1.5, 1.5, 1.5, 1.0]
             else:
                 scale_weights = [1.0] * len(n_mels)
         if hf_tilt is None:
-            hf_tilt = 1.35 if is_22k else 1.0
+            hf_tilt = 1.35 if use_tuned_defaults else 1.0
 
         if not (len(n_mels) == len(window_lengths) == len(scale_weights)):
             raise ValueError(
