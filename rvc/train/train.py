@@ -2430,16 +2430,9 @@ class Trainer:
         loss_eo = upsample_anti_imaging_loss(self.generator())
         if loss_eo is not None:
             loss_eo = loss_eo * UPSAMPLE_EO_WEIGHT
-        if self.use_combd:
-            # CoMBD suppresses Fs/2 and Fs/4 imaging directly; keep the mirror metric
-            # logged in TensorBoard without applying the STFT nyquist_mirror_loss penalty.
-            with torch.no_grad():
-                self._last_nyquist_mirror = nyquist_mirror_energy(y_hat.detach())
-            loss_mir = None
-        else:
-            loss_mir, mir_raw = nyquist_mirror_loss(y_hat, wave, return_raw=True)
-            self._last_nyquist_mirror = mir_raw
-            loss_mir = loss_mir * NYQUIST_MIRROR_WEIGHT
+        loss_mir, mir_raw = nyquist_mirror_loss(y_hat, wave, return_raw=True)
+        self._last_nyquist_mirror = mir_raw
+        loss_mir = loss_mir * NYQUIST_MIRROR_WEIGHT
         # KL already uses the whole update's valid frame count. The other
         # losses are per-clip means, including when buckets have different sizes.
         if clip_weight != 1.0:
