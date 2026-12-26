@@ -9,11 +9,6 @@ import soundfile as sf
 import torch
 import torchaudio
 
-try:
-    import soxr
-except ImportError:
-    soxr = None
-
 from shared.preprocess.constants import (
     AUTOMATIC_DECODE_BLOCK_SECONDS,
     RESAMPLE_LOWPASS_FILTER_WIDTH,
@@ -104,16 +99,6 @@ def _resample_audio(
         audio = np.array(audio, dtype=np.float32, copy=True, order="C")
     if audio.size == 0 or source_sample_rate == target_sample_rate:
         return audio
-    if resampler is None and soxr is not None:
-        return np.ascontiguousarray(
-            soxr.resample(
-                audio,
-                int(source_sample_rate),
-                int(target_sample_rate),
-                quality="VHQ",
-            ),
-            dtype=np.float32,
-        )
     if resampler is None:
         resampler = _get_resampler(source_sample_rate, target_sample_rate)
     waveform = torch.from_numpy(audio).unsqueeze(0)
@@ -229,7 +214,7 @@ class FFmpegAudioStreamReader:
         self.source_sample_rate = _get_audio_sample_rate(file)
         self.target_sample_rate = sample_rate
         self.resampler = None
-        if self.source_sample_rate != self.target_sample_rate and soxr is None:
+        if self.source_sample_rate != self.target_sample_rate:
             self.resampler = _get_resampler(
                 self.source_sample_rate, self.target_sample_rate
             )
