@@ -6,6 +6,10 @@ from torch.nn.utils.parametrizations import weight_norm
 from rvc.algorithm.commons import get_padding
 from rvc.algorithm.residuals import LRELU_SLOPE
 
+# Descript Audio Codec-style frequency sub-bands (fraction of Nyquist) for 32 kHz MRD:
+# 0-1.6, 1.6-4.0, 4.0-8.0 (breaths/sibilants), 8.0-12.0 (air), 12.0-16.0 kHz (top air/aliasing).
+MRD_32K_BANDS = ((0.0, 0.1), (0.1, 0.25), (0.25, 0.5), (0.5, 0.75), (0.75, 1.0))
+
 
 def _remove_dc(x: torch.Tensor) -> torch.Tensor:
     """Remove per-clip DC offset so scale discriminators cannot exploit residual mean shifts."""
@@ -41,6 +45,7 @@ class MultiPeriodDiscriminator(torch.nn.Module):
         super().__init__()
 
         self.sample_rate = int(sample_rate)
+        mrd_kwargs = {}
         if version == "v1":
             periods = [2, 3, 5, 7, 11, 17]
             resolutions = []
@@ -51,6 +56,11 @@ class MultiPeriodDiscriminator(torch.nn.Module):
             periods = [2, 3, 5, 7, 11]
             if self.sample_rate == 32000:
                 resolutions = [[1024, 160, 800], [2048, 320, 1600], [512, 64, 320]]
+                mrd_kwargs = {
+                    "bands": MRD_32K_BANDS,
+                    "use_hann_window": True,
+                    "normalized_stft": True,
+                }
             else:
                 resolutions = [[1024, 120, 600], [2048, 220, 1100], [512, 50, 240]]
 
@@ -65,7 +75,7 @@ class MultiPeriodDiscriminator(torch.nn.Module):
         self.discriminators = torch.nn.ModuleList(
             scales
             + [DiscriminatorP(p) for p in periods]
-            + [DiscriminatorR(r) for r in resolutions]
+            + [DiscriminatorR(r, **mrd_kwargs) for r in resolutions]
         )
 
     def _run_sub_discriminator(self, d, y, y_hat):
@@ -251,13 +261,9 @@ class DiscriminatorP(torch.nn.Module):
 
 
 class DiscriminatorR(torch.nn.Module):
-    def __init__(self, resolution):
-        super().__init__()
-
-        self.resolution = resolution
-        self.lrelu_slope = 0.1
-
-        self.convs = torch.nn.ModuleList(
+    @staticmethod
+    def _make_conv_stack():
+        return torch.nn.ModuleList(
             [
                 weight_norm(
                     torch.nn.Conv2d(
@@ -304,20 +310,74 @@ class DiscriminatorR(torch.nn.Module):
                 ),
             ]
         )
+
+    def __init__(
+        self,
+        resolution,
+        *,
+        bands=None,
+        use_hann_window: bool = False,
+        normalized_stft: bool = False,
+    ):
+        super().__init__()
+
+        self.resolution = resolution
+        self.lrelu_slope = 0.1
+        self.use_hann_window = bool(use_hann_window)
+        self.normalized_stft = bool(normalized_stft)
+        self.bands = tuple(bands) if bands is not None else None
+
+        win_length = resolution[2]
+        window = (
+            torch.hann_window(win_length, dtype=torch.float32)
+            if self.use_hann_window
+            else torch.ones(win_length, dtype=torch.float32)
+        )
+        self.register_buffer("window", window, persistent=False)
+
+        if self.bands is not None:
+            n_bins = resolution[0] // 2 + 1
+            self.band_slices = [
+                (int(lo * n_bins), int(hi * n_bins)) for lo, hi in self.bands
+            ]
+            self.convs = None
+            self.band_convs = torch.nn.ModuleList(
+                [self._make_conv_stack() for _ in self.band_slices]
+            )
+        else:
+            self.band_slices = None
+            self.convs = self._make_conv_stack()
+            self.band_convs = None
+
         self.conv_post = weight_norm(torch.nn.Conv2d(32, 1, (3, 3), padding=(1, 1)))
 
     def forward(self, x):
         fmap = []
 
-        # spectrogram() already outputs FP32, and DiscriminatorR is tiny (~94k params
-        # per branch, eager). Run the full MRD branch in FP32 under autocast so
-        # quiet/silent STFT frames cannot overflow convs.0/convs.1+ bias grads in FP16.
+        # spectrogram() already outputs FP32, and DiscriminatorR is tiny and eager.
+        # Run the full MRD branch in FP32 under autocast so quiet/silent STFT frames
+        # cannot overflow convs.0/convs.1+ bias grads in FP16.
         with torch.amp.autocast(x.device.type, enabled=False):
-            x = self.spectrogram(x).unsqueeze(1).to(self.convs[0].weight.dtype)
+            spec = self.spectrogram(x).unsqueeze(1).to(self.conv_post.bias.dtype)
 
-            for layer in self.convs:
-                x = F.leaky_relu(layer(x), self.lrelu_slope, inplace=True)
-                fmap.append(x)
+            if self.band_convs is not None:
+                band_xs = [spec[:, :, lo:hi, :] for lo, hi in self.band_slices]
+                num_layers = len(self.band_convs[0])
+                for layer_idx in range(num_layers):
+                    band_xs = [
+                        F.leaky_relu(
+                            stack[layer_idx](bx), self.lrelu_slope, inplace=True
+                        )
+                        for bx, stack in zip(band_xs, self.band_convs)
+                    ]
+                    fmap.append(torch.cat(band_xs, dim=2))
+                x = fmap[-1]
+            else:
+                x = spec
+                for layer in self.convs:
+                    x = F.leaky_relu(layer(x), self.lrelu_slope, inplace=True)
+                    fmap.append(x)
+
             x = self.conv_post(x)
             fmap.append(x)
 
@@ -337,8 +397,9 @@ class DiscriminatorR(torch.nn.Module):
                 n_fft=n_fft,
                 hop_length=hop_length,
                 win_length=win_length,
-                window=torch.ones(win_length, device=x.device, dtype=torch.float32),
+                window=self.window.to(device=x.device, dtype=torch.float32),
                 center=False,
+                normalized=self.normalized_stft,
                 return_complex=True,
             )
 

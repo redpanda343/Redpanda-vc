@@ -7,12 +7,17 @@ from unittest.mock import patch
 import torch
 from click.testing import CliRunner
 
-from rvc.algorithm.discriminators import DiscriminatorR, MultiPeriodDiscriminator
+from rvc.algorithm.discriminators import (
+    MRD_32K_BANDS,
+    DiscriminatorR,
+    MultiPeriodDiscriminator,
+)
 from rvc.algorithm.synthesizers import Synthesizer
 from rvc.train.losses import discriminator_loss, feature_loss, generator_loss
 from rvc.train.train import (
     CONVERT_PRETRAIN_RESET_PREFIXES,
     Trainer,
+    discriminator_checkpoint_info,
     parse_arguments,
 )
 from rvc.train.utils import HParams, replace_keys_in_dict, save_checkpoint
@@ -50,6 +55,18 @@ class ConvertPretrainTests(unittest.TestCase):
             [d.resolution for d in mrd_32],
             [[1024, 160, 800], [2048, 320, 1600], [512, 64, 320]],
         )
+        for branch in mrd_32:
+            self.assertTrue(branch.use_hann_window)
+            self.assertTrue(branch.normalized_stft)
+            self.assertEqual(branch.bands, MRD_32K_BANDS)
+            self.assertIsNone(branch.convs)
+            self.assertEqual(len(branch.band_convs), len(MRD_32K_BANDS))
+            n_bins = branch.resolution[0] // 2 + 1
+            self.assertEqual(branch.band_slices[0][0], 0)
+            self.assertEqual(branch.band_slices[-1][1], n_bins)
+            self.assertEqual(
+                sum(hi - lo for lo, hi in branch.band_slices), n_bins
+            )
 
         disc_22 = MultiPeriodDiscriminator(
             version="v3", full_msd=True, sample_rate=22000
@@ -59,6 +76,20 @@ class ConvertPretrainTests(unittest.TestCase):
             [d.resolution for d in mrd_22],
             [[1024, 120, 600], [2048, 220, 1100], [512, 50, 240]],
         )
+        for branch in mrd_22:
+            self.assertFalse(branch.use_hann_window)
+            self.assertFalse(branch.normalized_stft)
+            self.assertIsNone(branch.band_convs)
+            self.assertIsNotNone(branch.convs)
+
+        # Verify checkpoint metadata detection recognizes multi-band 32 kHz v3 D.
+        with tempfile.TemporaryDirectory() as tmp:
+            d32_path = Path(tmp) / "D_32k.pth"
+            torch.save({"model": disc_32.state_dict()}, d32_path)
+            info = discriminator_checkpoint_info(str(d32_path))
+            self.assertIsNotNone(info)
+            self.assertEqual(info.version, "v3")
+            self.assertTrue(info.full_msd)
 
         # Verify forward & backward on 32 kHz 0.4s segment_size (12800 samples).
         real = torch.randn(1, 1, 12800)
@@ -66,6 +97,8 @@ class ConvertPretrainTests(unittest.TestCase):
         real_s, fake_s, real_m, fake_m = disc_32(real, fake)
         self.assertEqual(len(real_s), 11)
         self.assertEqual(len(fake_s), 11)
+        for fmap_r in real_m[-3:]:
+            self.assertEqual(len(fmap_r), 6)
         loss = (
             generator_loss(fake_s)[0]
             + feature_loss(real_m, fake_m)
@@ -77,6 +110,9 @@ class ConvertPretrainTests(unittest.TestCase):
         for branch in mrd_32:
             self.assertIsNotNone(branch.conv_post.bias.grad)
             self.assertTrue(branch.conv_post.bias.grad.isfinite().all())
+            for stack in branch.band_convs:
+                self.assertIsNotNone(stack[0].bias.grad)
+                self.assertTrue(stack[0].bias.grad.isfinite().all())
 
     def test_convert_pretrain_loads_finetuneable_and_resets_specified_modules(self):
         cfg22 = _tiny_config(22000)

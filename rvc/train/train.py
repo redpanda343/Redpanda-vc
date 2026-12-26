@@ -933,10 +933,14 @@ def discriminator_checkpoint_info(checkpoint_path):
     if len(indices) == num_scales + 6:
         version = "v1"
     elif len(indices) == num_scales + 8:
-        # V3 has five period branches followed by STFT kernels of width nine.
-        prefix = f"discriminators.{num_scales + 5}.convs.0."
+        # V3 has five period branches followed by STFT kernels of width nine
+        # (single-band convs.0.* or multi-band band_convs.0.0.*).
+        prefixes = (
+            f"discriminators.{num_scales + 5}.convs.0.",
+            f"discriminators.{num_scales + 5}.band_convs.0.0.",
+        )
         has_stft = any(
-            key.startswith(prefix) and value.ndim == 4 and value.shape[-1] == 9
+            key.startswith(prefixes) and value.ndim == 4 and value.shape[-1] == 9
             for key, value in state.items()
         )
         version = "v3" if has_stft else "v2"
