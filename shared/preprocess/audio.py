@@ -9,6 +9,11 @@ import soundfile as sf
 import torch
 import torchaudio
 
+try:
+    import soxr
+except ImportError:
+    soxr = None
+
 from shared.preprocess.constants import (
     AUTOMATIC_DECODE_BLOCK_SECONDS,
     RESAMPLE_LOWPASS_FILTER_WIDTH,
@@ -97,8 +102,18 @@ def _resample_audio(
     audio = np.asarray(audio, dtype=np.float32)
     if not audio.flags.c_contiguous or not audio.flags.writeable:
         audio = np.array(audio, dtype=np.float32, copy=True, order="C")
-    if source_sample_rate == target_sample_rate:
+    if audio.size == 0 or source_sample_rate == target_sample_rate:
         return audio
+    if resampler is None and soxr is not None:
+        return np.ascontiguousarray(
+            soxr.resample(
+                audio,
+                int(source_sample_rate),
+                int(target_sample_rate),
+                quality="VHQ",
+            ),
+            dtype=np.float32,
+        )
     if resampler is None:
         resampler = _get_resampler(source_sample_rate, target_sample_rate)
     waveform = torch.from_numpy(audio).unsqueeze(0)
@@ -109,6 +124,13 @@ def _resample_audio(
 
 def load_audio_ffmpeg(file: str, sample_rate: int) -> np.ndarray:
     file = _clean_audio_path(file)
+    try:
+        audio, source_sample_rate = sf.read(file, dtype="float32", always_2d=False)
+        if audio.ndim > 1:
+            audio = audio.mean(axis=1, dtype=np.float32)
+        return _resample_audio(audio, int(source_sample_rate), sample_rate)
+    except (RuntimeError, TypeError, ValueError, OSError):
+        pass
     source_sample_rate = _get_audio_sample_rate(file)
     command = [
         _ffmpeg_path(),
@@ -207,7 +229,7 @@ class FFmpegAudioStreamReader:
         self.source_sample_rate = _get_audio_sample_rate(file)
         self.target_sample_rate = sample_rate
         self.resampler = None
-        if self.source_sample_rate != self.target_sample_rate:
+        if self.source_sample_rate != self.target_sample_rate and soxr is None:
             self.resampler = _get_resampler(
                 self.source_sample_rate, self.target_sample_rate
             )

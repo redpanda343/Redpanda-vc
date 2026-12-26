@@ -11,6 +11,11 @@ from pathlib import Path
 import numpy as np
 from scipy.signal import resample_poly
 
+try:
+    import soxr
+except ImportError:
+    soxr = None
+
 FIRERED_SAMPLE_RATE = 16000
 FIRERED_FRAME_LENGTH_SAMPLES = 400
 FIRERED_FRAME_SHIFT_SAMPLES = 160
@@ -358,13 +363,21 @@ class Slicer:
         samples = waveform.mean(axis=0) if waveform.ndim > 1 else waveform
         samples = np.asarray(samples, dtype=np.float32)
 
-        if self.sr != FIRERED_SAMPLE_RATE:
-            divisor = math.gcd(self.sr, FIRERED_SAMPLE_RATE)
-            samples = resample_poly(
-                samples,
-                FIRERED_SAMPLE_RATE // divisor,
-                self.sr // divisor,
-            ).astype(np.float32, copy=False)
+        if self.sr != FIRERED_SAMPLE_RATE and samples.size:
+            if soxr is not None:
+                samples = soxr.resample(
+                    samples,
+                    self.sr,
+                    FIRERED_SAMPLE_RATE,
+                    quality="HQ",
+                ).astype(np.float32, copy=False)
+            else:
+                divisor = math.gcd(self.sr, FIRERED_SAMPLE_RATE)
+                samples = resample_poly(
+                    samples,
+                    FIRERED_SAMPLE_RATE // divisor,
+                    self.sr // divisor,
+                ).astype(np.float32, copy=False)
 
         return np.rint(np.clip(samples, -1.0, 1.0) * 32767.0).astype(np.int16)
 

@@ -66,7 +66,15 @@ def initialize_preprocess_worker(
     sr, exp_dir, dataset_format, audio_write_workers, torch_threads, version
 ):
     global _PROCESS_PREPROCESSOR
-    torch.set_num_threads(max(1, int(torch_threads)))
+    threads = max(1, int(torch_threads))
+    for env_var in (
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+    ):
+        os.environ[env_var] = str(threads)
+    torch.set_num_threads(threads)
     try:
         torch.set_num_interop_threads(1)
     except RuntimeError:
@@ -294,6 +302,15 @@ def preprocess_training_set(
     )
     executor_kwargs = {}
     if not use_fireredvad_gpu:
+        worker_threads = max(1, available_cpus // active_workers)
+        if active_workers > 1:
+            for env_var in (
+                "OMP_NUM_THREADS",
+                "OPENBLAS_NUM_THREADS",
+                "MKL_NUM_THREADS",
+                "NUMEXPR_NUM_THREADS",
+            ):
+                os.environ[env_var] = str(worker_threads)
         executor_kwargs = {
             "initializer": initialize_preprocess_worker,
             "initargs": (
@@ -301,7 +318,7 @@ def preprocess_training_set(
                 exp_dir,
                 dataset_format,
                 pp.audio_write_workers,
-                max(1, available_cpus // active_workers),
+                worker_threads,
                 version,
             ),
         }

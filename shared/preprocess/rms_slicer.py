@@ -170,37 +170,28 @@ def get_rms(
     if window_count <= 0:
         return _legacy_get_rms(y, frame_length, hop_length, pad_mode)
     total_frames = (window_count - 1) // hop_length + 1
-    padded = None
-    if pad_mode != "constant":
-        padded = np.pad(y, (half_frame, half_frame), mode=pad_mode)
+    if pad_mode == "constant":
+        n_samples = y.shape[0]
+        csum = np.empty(n_samples + 1, dtype=np.float64)
+        csum[0] = 0.0
+        np.cumsum(np.square(y, dtype=np.float64), out=csum[1:])
+        raw_starts = np.arange(total_frames, dtype=np.int64) * hop_length - half_frame
+        starts = np.clip(raw_starts, 0, n_samples)
+        ends = np.clip(raw_starts + frame_length, 0, n_samples)
+        power = np.maximum(csum[ends] - csum[starts], 0.0) / float(frame_length)
+        out_dtype = np.result_type(y.dtype, np.float32)
+        return np.sqrt(power).astype(out_dtype, copy=False)[np.newaxis, :]
+
+    padded = np.pad(y, (half_frame, half_frame), mode=pad_mode)
     power_chunks = []
     for first_frame in range(0, total_frames, frames_per_chunk):
         frame_count = min(frames_per_chunk, total_frames - first_frame)
-        if padded is not None:
-            padded_start = first_frame * hop_length
-            padded_end = (
-                (first_frame + frame_count - 1) * hop_length
-                + frame_length
-            )
-            block = padded[padded_start:padded_end]
-        else:
-            block_start = first_frame * hop_length - half_frame
-            block_end = (
-                (first_frame + frame_count - 1) * hop_length
-                - half_frame
-                + frame_length
-            )
-            source_start = max(0, block_start)
-            source_end = min(y.shape[0], block_end)
-            block = y[source_start:source_end]
-            left_padding = source_start - block_start
-            right_padding = block_end - source_end
-            if left_padding or right_padding:
-                block = np.pad(
-                    block,
-                    (left_padding, right_padding),
-                    mode="constant",
-                )
+        padded_start = first_frame * hop_length
+        padded_end = (
+            (first_frame + frame_count - 1) * hop_length
+            + frame_length
+        )
+        block = padded[padded_start:padded_end]
         frames = np.lib.stride_tricks.sliding_window_view(
             block, frame_length
         )[::hop_length]

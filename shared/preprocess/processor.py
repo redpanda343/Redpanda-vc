@@ -1,6 +1,5 @@
 import os
 
-import librosa
 import noisereduce as nr
 import numpy as np
 import soundfile as sf
@@ -362,7 +361,7 @@ class PreProcess:
         normalization_mode: str,
     ):
         audio = load_audio_ffmpeg(path, self.sr)
-        duration_s = librosa.get_duration(y=audio, sr=self.sr)
+        duration_s = len(audio) / self.sr
         audio = self._prepare_audio(
             audio,
             noise_reduction,
@@ -487,7 +486,7 @@ class PreProcess:
                 )
 
             audio = load_audio_ffmpeg(path, self.sr)
-            audio_length = librosa.get_duration(y=audio, sr=self.sr)
+            audio_length = len(audio) / self.sr
             audio = self._prepare_audio(
                 audio,
                 noise_reduction,
