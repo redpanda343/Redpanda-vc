@@ -199,12 +199,14 @@ class HiFiGANNSFGenerator(torch.nn.Module):
         gin_channels: int,
         sr: int,
         checkpointing: bool = False,
+        combd_projections: bool = False,
     ):
         super(HiFiGANNSFGenerator, self).__init__()
 
         self.num_kernels = len(resblock_kernel_sizes)
         self.num_upsamples = len(upsample_rates)
         self.checkpointing = checkpointing
+        self.combd_projections = bool(combd_projections)
         self.f0_upsamp = torch.nn.Upsample(scale_factor=math.prod(upsample_rates))
         self.m_source = SourceModuleHnNSF(sample_rate=sr, harmonic_num=0)
 
@@ -278,6 +280,23 @@ class HiFiGANNSFGenerator(torch.nn.Module):
         )
 
         self.conv_post = torch.nn.Conv1d(channels[-1], 1, 7, 1, padding=3, bias=False)
+        if self.combd_projections:
+            if len(upsample_rates) < 3 or list(upsample_rates[-2:]) != [2, 2]:
+                raise ValueError(
+                    "CoMBD intermediate projections require at least 3 upsample stages "
+                    f"ending in [2, 2], got {upsample_rates}."
+                )
+            # Training-only Avocodo CoMBD projections at Fs/4 (after ups[-3]) and Fs/2
+            # (after ups[-2]); stripped from exported inference checkpoints like enc_q.
+            self.combd_projs = torch.nn.ModuleList(
+                [
+                    torch.nn.Conv1d(channels[-3], 1, 7, 1, padding=3, bias=False),
+                    torch.nn.Conv1d(channels[-2], 1, 7, 1, padding=3, bias=False),
+                ]
+            )
+            self.combd_projs.apply(init_weights)
+        else:
+            self.combd_projs = None
         self.ups.apply(init_weights)
 
         if gin_channels != 0:
@@ -292,6 +311,7 @@ class HiFiGANNSFGenerator(torch.nn.Module):
         f0: torch.Tensor,
         g: Optional[torch.Tensor] = None,
         n_res: Optional[int] = None,
+        return_intermediates: bool = False,
     ):
         har_source, _, _ = self.m_source(f0, self.upp)
         har_source = har_source.transpose(1, 2)
@@ -308,8 +328,15 @@ class HiFiGANNSFGenerator(torch.nn.Module):
         if g is not None:
             x = x + self.cond(g)
 
+        collect_intermediates = bool(
+            return_intermediates and self.combd_projs is not None
+        )
+        y_f4 = None
+        y_f2 = None
         for i, (ups, noise_convs) in enumerate(zip(self.ups, self.noise_convs)):
-            x = torch.nn.functional.leaky_relu(x, self.lrelu_slope, inplace=True)
+            x = torch.nn.functional.leaky_relu(
+                x, self.lrelu_slope, inplace=not collect_intermediates
+            )
             # Apply upsampling layer
             checkpointed = self.training and self.checkpointing
             x = checkpoint(ups, x, use_reentrant=False) if checkpointed else ups(x)
@@ -319,11 +346,26 @@ class HiFiGANNSFGenerator(torch.nn.Module):
                 y = checkpoint(resblock, x, use_reentrant=False) if checkpointed else resblock(x)
                 xs = y if xs is None else xs + y
             x = xs / self.num_kernels
+            if collect_intermediates:
+                if i == self.num_upsamples - 3:
+                    with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                        proj_in = torch.nn.functional.leaky_relu(
+                            x.to(self.combd_projs[0].weight.dtype)
+                        )
+                        y_f4 = torch.tanh(self.combd_projs[0](proj_in))
+                elif i == self.num_upsamples - 2:
+                    with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                        proj_in = torch.nn.functional.leaky_relu(
+                            x.to(self.combd_projs[1].weight.dtype)
+                        )
+                        y_f2 = torch.tanh(self.combd_projs[1](proj_in))
 
-        x = torch.nn.functional.leaky_relu(x, inplace=True)
+        x = torch.nn.functional.leaky_relu(x, inplace=not collect_intermediates)
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
             x = torch.tanh(self.conv_post(x.to(self.conv_post.weight.dtype)))
 
+        if collect_intermediates:
+            return x, y_f2, y_f4
         return x
 
     def remove_weight_norm(self):

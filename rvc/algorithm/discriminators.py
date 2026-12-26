@@ -1,3 +1,5 @@
+import math
+
 import torch
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
@@ -9,6 +11,57 @@ from rvc.algorithm.residuals import LRELU_SLOPE
 # Descript Audio Codec-style frequency sub-bands (fraction of Nyquist) for 32 kHz MRD:
 # 0-1.6, 1.6-4.0, 4.0-8.0 (breaths/sibilants), 8.0-12.0 (air), 12.0-16.0 kHz (top air/aliasing).
 MRD_32K_BANDS = ((0.0, 0.1), (0.1, 0.25), (0.25, 0.5), (0.5, 0.75), (0.75, 1.0))
+
+# Avocodo (arXiv:2206.13404, Table 6) PQMF parameters for Fs/2 (N=2) and Fs/4 (N=4) downsampling.
+COMBD_PQMF_SPECS = (
+    (2, 256, 0.25, 10.0),
+    (4, 192, 0.13, 10.0),
+)
+
+
+class PQMFDownsampler(torch.nn.Module):
+    """Anti-aliasing PQMF lowest-subband (b_1) downsampler from Avocodo (arXiv:2206.13404)."""
+
+    def __init__(self, subbands: int, taps: int, cutoff_ratio: float, beta: float):
+        super().__init__()
+        if taps % 2 != 0:
+            raise ValueError(f"PQMF taps must be even, got {taps}.")
+        if not (0.0 < cutoff_ratio < 1.0):
+            raise ValueError(f"PQMF cutoff_ratio must be in (0, 1), got {cutoff_ratio}.")
+        self.subbands = int(subbands)
+        self.taps = int(taps)
+        self.cutoff_ratio = float(cutoff_ratio)
+        self.beta = float(beta)
+        self.pad = self.taps // 2
+
+        # Kaiser-windowed sinc prototype filter (length taps + 1) computed in FP64.
+        idx = torch.arange(self.taps + 1, dtype=torch.float64) - 0.5 * self.taps
+        h_proto = self.cutoff_ratio * torch.sinc(self.cutoff_ratio * idx)
+        window = torch.kaiser_window(
+            self.taps + 1, periodic=False, beta=self.beta, dtype=torch.float64
+        )
+        h_proto = h_proto * window
+
+        # Cosine-modulated analysis filter for the lowest sub-band (k = 0).
+        h_b0 = (
+            2.0
+            * h_proto
+            * torch.cos(
+                (math.pi / (2.0 * self.subbands)) * idx + math.pi / 4.0
+            )
+        )
+        self.register_buffer(
+            "analysis_filter",
+            h_b0.to(dtype=torch.float32).view(1, 1, -1),
+            persistent=False,
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        orig_dtype = x.dtype
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            x_f32 = F.pad(x.float(), (self.pad, self.pad), mode="constant", value=0.0)
+            y = F.conv1d(x_f32, self.analysis_filter.float(), stride=self.subbands)
+        return y.to(dtype=orig_dtype)
 
 
 def _remove_dc(x: torch.Tensor) -> torch.Tensor:
@@ -66,12 +119,24 @@ class MultiPeriodDiscriminator(torch.nn.Module):
 
         self.checkpointing = checkpointing
         self._compiled_pairs = None
+        self._compiled_combd_triples = None
+        self.use_pqmf_scales = bool(full_msd and self.sample_rate == 32000)
         if full_msd:
             scales = [DiscriminatorS(full_msd=True) for _ in range(3)]
         else:
             scales = [DiscriminatorS()]
         self.num_scales = len(scales)
-        self.scale_pool = torch.nn.AvgPool1d(4, 2, padding=2) if full_msd else None
+        if self.use_pqmf_scales:
+            self.scale_pool = None
+            self.pqmf_scales = torch.nn.ModuleList(
+                [
+                    PQMFDownsampler(subbands, taps, cutoff_ratio, beta)
+                    for subbands, taps, cutoff_ratio, beta in COMBD_PQMF_SPECS
+                ]
+            )
+        else:
+            self.scale_pool = torch.nn.AvgPool1d(4, 2, padding=2) if full_msd else None
+            self.pqmf_scales = None
         self.discriminators = torch.nn.ModuleList(
             scales
             + [DiscriminatorP(p) for p in periods]
@@ -86,6 +151,17 @@ class MultiPeriodDiscriminator(torch.nn.Module):
             y_d_r, fmap_r = d(y)
             y_d_g, fmap_g = d(y_hat)
         return y_d_r, y_d_g, fmap_r, fmap_g
+
+    def _run_combd_sub_discriminator(self, d, y, y_hat, y_hat_inter):
+        if self.training and self.checkpointing:
+            y_d_r, fmap_r = checkpoint(d, y, use_reentrant=False)
+            y_d_g, fmap_g = checkpoint(d, y_hat, use_reentrant=False)
+            y_d_i, fmap_i = checkpoint(d, y_hat_inter, use_reentrant=False)
+        else:
+            y_d_r, fmap_r = d(y)
+            y_d_g, fmap_g = d(y_hat)
+            y_d_i, fmap_i = d(y_hat_inter)
+        return y_d_r, y_d_g, y_d_i, fmap_r, fmap_g, fmap_i
 
     def compile_submodules(self, mode: str = "default"):
         # Compile each sub-discriminator's (real, fake) pair separately so
@@ -110,11 +186,69 @@ class MultiPeriodDiscriminator(torch.nn.Module):
             compiled.append(torch.compile(pair, mode=mode))
         self._compiled_pairs = compiled
 
-    def forward(self, y, y_hat):
+        if self.use_pqmf_scales:
+            combd_triples = []
+            for scale_idx in range(1, self.num_scales):
+                d = self.discriminators[scale_idx]
+
+                def triple(y, y_hat, y_hat_inter, disc=d):
+                    return self._run_combd_sub_discriminator(
+                        disc, y, y_hat, y_hat_inter
+                    )
+
+                name = f"_compiled_combd_disc_{scale_idx}"
+                triple.__name__ = name
+                triple.__code__ = triple.__code__.replace(co_name=name)
+                combd_triples.append(torch.compile(triple, mode=mode))
+            self._compiled_combd_triples = combd_triples
+        else:
+            self._compiled_combd_triples = None
+
+    def forward(self, y, y_hat, y_hat_intermediates=None):
         y_d_rs, y_d_gs, fmap_rs, fmap_gs = [], [], [], []
         real, fake = y, y_hat
         for i, d in enumerate(self.discriminators):
-            # Pool cumulatively for the MSD only. Period and STFT branches use raw audio.
+            if self.use_pqmf_scales and 0 < i < self.num_scales:
+                pqmf = self.pqmf_scales[i - 1]
+                real_s, fake_s = pqmf(y), pqmf(y_hat)
+                if y_hat_intermediates is not None:
+                    inter_s = y_hat_intermediates[i - 1]
+                    if self._compiled_combd_triples is not None:
+                        y_d_r, y_d_g, y_d_i, fmap_r, fmap_g, fmap_i = (
+                            self._compiled_combd_triples[i - 1](
+                                real_s, fake_s, inter_s
+                            )
+                        )
+                    else:
+                        y_d_r, y_d_g, y_d_i, fmap_r, fmap_g, fmap_i = (
+                            self._run_combd_sub_discriminator(
+                                d, real_s, fake_s, inter_s
+                            )
+                        )
+                    y_d_rs.append(y_d_r)
+                    y_d_gs.append(y_d_g)
+                    fmap_rs.append(fmap_r)
+                    fmap_gs.append(fmap_g)
+                    y_d_rs.append(y_d_r)
+                    y_d_gs.append(y_d_i)
+                    fmap_rs.append(fmap_r)
+                    fmap_gs.append(fmap_i)
+                    continue
+                if self._compiled_pairs is not None:
+                    y_d_r, y_d_g, fmap_r, fmap_g = self._compiled_pairs[i](
+                        real_s, fake_s
+                    )
+                else:
+                    y_d_r, y_d_g, fmap_r, fmap_g = self._run_sub_discriminator(
+                        d, real_s, fake_s
+                    )
+                y_d_rs.append(y_d_r)
+                y_d_gs.append(y_d_g)
+                fmap_rs.append(fmap_r)
+                fmap_gs.append(fmap_g)
+                continue
+
+            # Pool cumulatively for non-PQMF MSD only. Period and STFT branches use raw audio.
             if 0 < i < self.num_scales:
                 real, fake = self.scale_pool(real), self.scale_pool(fake)
             elif i == self.num_scales:

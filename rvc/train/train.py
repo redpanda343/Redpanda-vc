@@ -115,7 +115,7 @@ class AsyncInferenceExporter:
             with torch.cuda.stream(self.copy_stream):
                 self.copy_stream.wait_stream(current_stream)
                 for key, value in state_dict.items():
-                    if "enc_q" in key:
+                    if "enc_q" in key or "combd_projs" in key:
                         continue
                     value = value.detach()
                     dtype = export_dtype if value.is_floating_point() else value.dtype
@@ -140,7 +140,7 @@ class AsyncInferenceExporter:
                 copy=True,
             )
             for key, value in state_dict.items()
-            if "enc_q" not in key
+            if "enc_q" not in key and "combd_projs" not in key
         }
 
     def submit(self, state_dict, export_dtype, **export_args):
@@ -204,7 +204,7 @@ class GeneratorEMA:
         live = {
             key: value
             for key, value in model.state_dict().items()
-            if "enc_q" not in key
+            if "enc_q" not in key and "combd_projs" not in key
         }
         self.weights = {key: value.clone() for key, value in live.items()}
         float_keys = [key for key, value in live.items() if value.is_floating_point()]
@@ -731,17 +731,51 @@ def build_optimizer_param_groups(
 
 
 def jitter_discriminator_pair(
-    wave, y_hat, max_shift=DISC_JITTER_SHIFT, generator=None
+    wave, y_hat, max_shift=DISC_JITTER_SHIFT, generator=None, intermediates=None
 ):
-    """Crop (wave, y_hat) at a shared random offset in [0, max_shift) with static length T - max_shift."""
-    length = min(wave.size(-1), y_hat.size(-1))
-    if max_shift <= 0 or length <= max_shift * 2:
-        return wave, y_hat
-    offset = int(torch.randint(0, max_shift, (), generator=generator).item())
-    out_len = length - max_shift
+    """Crop (wave, y_hat) at a shared random offset in [0, max_shift) with static length T - max_shift.
+
+    When ``intermediates`` (a ``(y_f2, y_f4)`` tuple for CoMBD) is provided, the crop length
+    and offset are aligned to multiples of 4 samples so Fs, Fs/2, and Fs/4 stay sample-aligned
+    for PQMF downsampling and feature matching.
+    """
+    if intermediates is None:
+        length = min(wave.size(-1), y_hat.size(-1))
+        if max_shift <= 0 or length <= max_shift * 2:
+            return wave, y_hat
+        offset = int(torch.randint(0, max_shift, (), generator=generator).item())
+        out_len = length - max_shift
+        return (
+            wave[..., offset : offset + out_len].contiguous(),
+            y_hat[..., offset : offset + out_len].contiguous(),
+        )
+
+    y_f2, y_f4 = intermediates
+    stride = 4
+    length = min(
+        wave.size(-1), y_hat.size(-1), y_f2.size(-1) * 2, y_f4.size(-1) * 4
+    )
+    length = (length // stride) * stride
+    shift_steps = max_shift // stride
+    aligned_shift = shift_steps * stride
+    if shift_steps <= 0 or length <= aligned_shift * 2:
+        return (
+            wave[..., :length].contiguous(),
+            y_hat[..., :length].contiguous(),
+            (
+                y_f2[..., : length // 2].contiguous(),
+                y_f4[..., : length // 4].contiguous(),
+            ),
+        )
+    offset = int(torch.randint(0, shift_steps, (), generator=generator).item()) * stride
+    out_len = length - aligned_shift
     return (
         wave[..., offset : offset + out_len].contiguous(),
         y_hat[..., offset : offset + out_len].contiguous(),
+        (
+            y_f2[..., offset // 2 : (offset + out_len) // 2].contiguous(),
+            y_f4[..., offset // 4 : (offset + out_len) // 4].contiguous(),
+        ),
     )
 
 
@@ -753,13 +787,18 @@ def msd0_r1_penalty(disc, real_audio):
     scale_subs = [s for s in subs if s.__class__.__name__ == "DiscriminatorS"]
     if not scale_subs:
         return None
+    pqmf_scales = getattr(disc, "pqmf_scales", None)
     scale_pool = getattr(disc, "scale_pool", None)
     with torch.amp.autocast(device_type=real_audio.device.type, enabled=False):
-        x_scale = real_audio.detach().float()
+        x_raw = real_audio.detach().float()
+        x_scale = x_raw
         penalties = []
         for idx, sub in enumerate(scale_subs):
-            if idx > 0 and scale_pool is not None:
-                x_scale = scale_pool(x_scale)
+            if idx > 0:
+                if pqmf_scales is not None and idx - 1 < len(pqmf_scales):
+                    x_scale = pqmf_scales[idx - 1](x_raw)
+                elif scale_pool is not None:
+                    x_scale = scale_pool(x_scale)
             x_branch = x_scale.detach().requires_grad_(True)
             score, _ = sub(x_branch)
             grad_x = torch.autograd.grad(
@@ -1182,6 +1221,11 @@ class Trainer:
         self.config = config
         self.device = device
         self.segment_frames = config.train.segment_size // config.data.hop_length
+        self.use_combd = bool(
+            config.data.sample_rate == 32000
+            and args.full_msd
+            and args.vocoder == "HiFi-GAN"
+        )
         self.log_interval = int(config.train.log_interval)
         if self.log_interval < 1:
             raise ValueError("train.log_interval must be at least 1")
@@ -1578,6 +1622,7 @@ class Trainer:
             vocoder=args.vocoder,
             checkpointing=args.checkpointing,
             randomized=randomized,
+            combd_projections=self.use_combd,
         )
         if (
             args.vocoder == "HiFi-GAN"
@@ -1939,6 +1984,22 @@ class Trainer:
                         target_norm = finite_norms.median()
                         fresh = (mean_vec * (target_norm / mean_norm)).to(dtype=fresh.dtype)
                 ckpt["emb_g.weight"] = fresh
+            if label == "G":
+                target_state = target.state_dict()
+                combd_keys = [k for k in target_state if "combd_projs" in k]
+                if combd_keys:
+                    missing_combd = [k for k in combd_keys if k not in ckpt]
+                    if missing_combd:
+                        for key in missing_combd:
+                            ckpt[key] = target_state[key].detach().cpu().clone()
+                        if getattr(self, "rank", 0) == 0:
+                            print(
+                                f"Initialized {len(missing_combd)} training-only CoMBD projection "
+                                f"tensors from scratch for {os.path.basename(path)}."
+                            )
+                else:
+                    for key in [k for k in ckpt if "combd_projs" in k]:
+                        del ckpt[key]
             target.load_state_dict(ckpt)
             del ckpt
         except Exception as e:
@@ -2242,15 +2303,28 @@ class Trainer:
         if self.cuda_graphs:
             # All compiled calls for one crop share a lifetime through backward.
             torch.compiler.cudagraph_mark_step_begin()
+        y_hat_intermediates = None
         with self.autocast():
             inputs = (phone, phone_lengths, pitch, pitchf, spec, spec_lengths, sid)
             if audio_only and randomized and hasattr(generator, "discriminator_audio"):
-                y_hat, ids_slice = generator.discriminator_audio(*inputs)
+                if self.use_combd:
+                    y_hat, ids_slice, y_hat_intermediates = generator.discriminator_audio(
+                        *inputs, return_intermediates=True
+                    )
+                else:
+                    y_hat, ids_slice = generator.discriminator_audio(*inputs)
             else:
-                y_hat, ids_slice, _, z_mask, latent = generator(*inputs)
+                if self.use_combd:
+                    y_hat, ids_slice, _, z_mask, latent, y_hat_intermediates = generator(
+                        *inputs, return_intermediates=True
+                    )
+                else:
+                    y_hat, ids_slice, _, z_mask, latent = generator(*inputs)
             if self.decoder_cuda_graphs:
-                # Keep the waveform alive through both discriminator calls.
+                # Keep the waveform (and CoMBD projections) alive through both discriminator calls.
                 y_hat = y_hat.clone()
+                if y_hat_intermediates is not None:
+                    y_hat_intermediates = tuple(t.clone() for t in y_hat_intermediates)
             if randomized:
                 wave = commons.slice_segments(
                     wave,
@@ -2259,15 +2333,32 @@ class Trainer:
                     dim=3,
                 )
         if audio_only:
-            return wave, y_hat
-        return wave, y_hat, spec, ids_slice, z_mask, latent
+            return wave, y_hat, y_hat_intermediates
+        return wave, y_hat, spec, ids_slice, z_mask, latent, y_hat_intermediates
 
-    def discriminator_objective(self, wave, y_hat, return_r1=False):
-        wave_d, y_hat_d = jitter_discriminator_pair(
-            wave, y_hat, generator=self._disc_jitter_rng
-        )
+    def discriminator_objective(
+        self, wave, y_hat, return_r1=False, y_hat_intermediates=None
+    ):
+        if y_hat_intermediates is not None:
+            wave_d, y_hat_d, inter_d = jitter_discriminator_pair(
+                wave,
+                y_hat,
+                generator=self._disc_jitter_rng,
+                intermediates=y_hat_intermediates,
+            )
+            inter_d_detached = tuple(t.detach() for t in inter_d)
+        else:
+            wave_d, y_hat_d = jitter_discriminator_pair(
+                wave, y_hat, generator=self._disc_jitter_rng
+            )
+            inter_d_detached = None
         with self.autocast():
-            real, fake, _, _ = self.net_d(wave_d, y_hat_d.detach())
+            if inter_d_detached is not None:
+                real, fake, _, _ = self.net_d(
+                    wave_d, y_hat_d.detach(), y_hat_intermediates=inter_d_detached
+                )
+            else:
+                real, fake, _, _ = self.net_d(wave_d, y_hat_d.detach())
         adv_loss = discriminator_loss(real, fake, return_details=False)[0]
         if not return_r1:
             return adv_loss
@@ -2277,14 +2368,36 @@ class Trainer:
         return adv_loss, r1
 
     def generator_objective(self, generated, frame_count, clip_weight):
-        wave, y_hat, spec, ids_slice, z_mask, (_, z_p, m_p, logs_p, _, logs_q) = generated
+        (
+            wave,
+            y_hat,
+            spec,
+            ids_slice,
+            z_mask,
+            (_, z_p, m_p, logs_p, _, logs_q),
+            y_hat_intermediates,
+        ) = generated
         # Build the mel branch first to match RVC's waveform gradient accumulation order.
         loss_mel = self.mel_loss(wave, y_hat, spec, ids_slice)
-        wave_d, y_hat_d = jitter_discriminator_pair(
-            wave, y_hat, generator=self._disc_jitter_rng
-        )
+        if y_hat_intermediates is not None:
+            wave_d, y_hat_d, inter_d = jitter_discriminator_pair(
+                wave,
+                y_hat,
+                generator=self._disc_jitter_rng,
+                intermediates=y_hat_intermediates,
+            )
+        else:
+            wave_d, y_hat_d = jitter_discriminator_pair(
+                wave, y_hat, generator=self._disc_jitter_rng
+            )
+            inter_d = None
         with self.autocast():
-            _, fake, fmap_r, fmap_g = self.net_d_for_generator(wave_d, y_hat_d)
+            if inter_d is not None:
+                _, fake, fmap_r, fmap_g = self.net_d_for_generator(
+                    wave_d, y_hat_d, y_hat_intermediates=inter_d
+                )
+            else:
+                _, fake, fmap_r, fmap_g = self.net_d_for_generator(wave_d, y_hat_d)
 
         loss_kl = kl_loss(z_p, logs_q, m_p, logs_p, z_mask, frame_count) * self.config.train.c_kl
         loss_fm = feature_loss(fmap_r, fmap_g)
@@ -2292,9 +2405,16 @@ class Trainer:
         loss_eo = upsample_anti_imaging_loss(self.generator())
         if loss_eo is not None:
             loss_eo = loss_eo * UPSAMPLE_EO_WEIGHT
-        loss_mir, mir_raw = nyquist_mirror_loss(y_hat, wave, return_raw=True)
-        self._last_nyquist_mirror = mir_raw
-        loss_mir = loss_mir * NYQUIST_MIRROR_WEIGHT
+        if self.use_combd:
+            # CoMBD suppresses Fs/2 and Fs/4 imaging directly; keep the mirror metric
+            # logged in TensorBoard without applying the STFT nyquist_mirror_loss penalty.
+            with torch.no_grad():
+                self._last_nyquist_mirror = nyquist_mirror_energy(y_hat.detach())
+            loss_mir = None
+        else:
+            loss_mir, mir_raw = nyquist_mirror_loss(y_hat, wave, return_raw=True)
+            self._last_nyquist_mirror = mir_raw
+            loss_mir = loss_mir * NYQUIST_MIRROR_WEIGHT
         # KL already uses the whole update's valid frame count. The other
         # losses are per-clip means, including when buckets have different sizes.
         if clip_weight != 1.0:
@@ -2303,10 +2423,13 @@ class Trainer:
             loss_gen = loss_gen * clip_weight
             if loss_eo is not None:
                 loss_eo = loss_eo * clip_weight
-            loss_mir = loss_mir * clip_weight
-        total = loss_gen + loss_fm + loss_mel + loss_kl + loss_mir
+            if loss_mir is not None:
+                loss_mir = loss_mir * clip_weight
+        total = loss_gen + loss_fm + loss_mel + loss_kl
         if loss_eo is not None:
             total = total + loss_eo
+        if loss_mir is not None:
+            total = total + loss_mir
         return total, loss_gen, loss_fm, loss_mel, loss_kl
 
     def train_step(self, batch, frame_count_cpu=None):
@@ -2405,7 +2528,7 @@ class Trainer:
                 for i, batch in enumerate(batches):
                     if accumulating:
                         with torch.no_grad():
-                            wave, y_hat = self.generator_forward(
+                            wave, y_hat, y_hat_intermediates = self.generator_forward(
                                 batch,
                                 self.generator(),
                                 audio_only=True,
@@ -2413,10 +2536,14 @@ class Trainer:
                             )
                     else:
                         wave, y_hat = single_output[:2]
+                        y_hat_intermediates = single_output[6]
                     with self._sync_context(self.net_d, i == len(batches) - 1):
                         if apply_r1:
                             adv_loss, r1 = self.discriminator_objective(
-                                wave, y_hat, return_r1=True
+                                wave,
+                                y_hat,
+                                return_r1=True,
+                                y_hat_intermediates=y_hat_intermediates,
                             )
                             loss = (
                                 adv_loss
@@ -2425,7 +2552,11 @@ class Trainer:
                                 else adv_loss
                             )
                         else:
-                            adv_loss = self.discriminator_objective(wave, y_hat)
+                            adv_loss = self.discriminator_objective(
+                                wave,
+                                y_hat,
+                                y_hat_intermediates=y_hat_intermediates,
+                            )
                             loss = adv_loss
                         if accumulating:
                             loss = loss * weights[i]

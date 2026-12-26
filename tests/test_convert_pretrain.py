@@ -11,13 +11,18 @@ from rvc.algorithm.discriminators import (
     MRD_32K_BANDS,
     DiscriminatorR,
     MultiPeriodDiscriminator,
+    PQMFDownsampler,
 )
 from rvc.algorithm.synthesizers import Synthesizer
 from rvc.train.losses import discriminator_loss, feature_loss, generator_loss
+from rvc.train.process.extract_model import extract_model
 from rvc.train.train import (
     CONVERT_PRETRAIN_RESET_PREFIXES,
+    DISC_JITTER_SHIFT,
     Trainer,
     discriminator_checkpoint_info,
+    jitter_discriminator_pair,
+    msd0_r1_penalty,
     parse_arguments,
 )
 from rvc.train.utils import HParams, replace_keys_in_dict, save_checkpoint
@@ -82,6 +87,24 @@ class ConvertPretrainTests(unittest.TestCase):
             self.assertIsNone(branch.band_convs)
             self.assertIsNotNone(branch.convs)
 
+        # Verify 32 kHz full_msd uses PQMF anti-aliasing scales while 22 kHz keeps AvgPool1d.
+        self.assertTrue(disc_32.use_pqmf_scales)
+        self.assertIsNone(disc_32.scale_pool)
+        self.assertEqual(len(disc_32.pqmf_scales), 2)
+        self.assertIsInstance(disc_32.pqmf_scales[0], PQMFDownsampler)
+        self.assertIsInstance(disc_32.pqmf_scales[1], PQMFDownsampler)
+        self.assertFalse(disc_22.use_pqmf_scales)
+        self.assertIsNotNone(disc_22.scale_pool)
+        self.assertIsNone(disc_22.pqmf_scales)
+
+        # Verify PQMF stops Nyquist-region tones while preserving low-band energy.
+        t = torch.arange(12800, dtype=torch.float32).view(1, 1, -1)
+        lo_tone = torch.sin(2.0 * torch.pi * 0.05 * t)
+        hi_tone = torch.sin(2.0 * torch.pi * 0.45 * t)
+        pqmf_2 = disc_32.pqmf_scales[0]
+        self.assertGreater(pqmf_2(lo_tone)[..., 200:-200].pow(2).mean().sqrt().item(), 0.65)
+        self.assertLess(pqmf_2(hi_tone)[..., 200:-200].pow(2).mean().sqrt().item(), 1e-4)
+
         # Verify checkpoint metadata detection recognizes multi-band 32 kHz v3 D.
         with tempfile.TemporaryDirectory() as tmp:
             d32_path = Path(tmp) / "D_32k.pth"
@@ -91,7 +114,8 @@ class ConvertPretrainTests(unittest.TestCase):
             self.assertEqual(info.version, "v3")
             self.assertTrue(info.full_msd)
 
-        # Verify forward & backward on 32 kHz 0.4s segment_size (12800 samples).
+        # Verify forward & backward on 32 kHz 0.4s segment_size (12800 samples)
+        # both without intermediates (11 outputs) and with CoMBD intermediates (13 outputs).
         real = torch.randn(1, 1, 12800)
         fake = torch.randn_like(real, requires_grad=True)
         real_s, fake_s, real_m, fake_m = disc_32(real, fake)
@@ -99,20 +123,51 @@ class ConvertPretrainTests(unittest.TestCase):
         self.assertEqual(len(fake_s), 11)
         for fmap_r in real_m[-3:]:
             self.assertEqual(len(fmap_r), 6)
+
+        y_f2 = torch.randn(1, 1, 6400, requires_grad=True)
+        y_f4 = torch.randn(1, 1, 3200, requires_grad=True)
+        real_c, fake_c, real_mc, fake_mc = disc_32(
+            real, fake, y_hat_intermediates=(y_f2, y_f4)
+        )
+        self.assertEqual(len(real_c), 13)
+        self.assertEqual(len(fake_c), 13)
         loss = (
-            generator_loss(fake_s)[0]
-            + feature_loss(real_m, fake_m)
-            + discriminator_loss(real_s, fake_s, return_details=False)[0]
+            generator_loss(fake_c)[0]
+            + feature_loss(real_mc, fake_mc)
+            + discriminator_loss(real_c, fake_c, return_details=False)[0]
         )
         loss.backward()
         self.assertTrue(fake.grad.isfinite().all())
         self.assertGreater(fake.grad.norm().item(), 0.0)
+        self.assertTrue(y_f2.grad.isfinite().all())
+        self.assertGreater(y_f2.grad.norm().item(), 0.0)
+        self.assertTrue(y_f4.grad.isfinite().all())
+        self.assertGreater(y_f4.grad.norm().item(), 0.0)
         for branch in mrd_32:
             self.assertIsNotNone(branch.conv_post.bias.grad)
             self.assertTrue(branch.conv_post.bias.grad.isfinite().all())
             for stack in branch.band_convs:
                 self.assertIsNotNone(stack[0].bias.grad)
                 self.assertTrue(stack[0].bias.grad.isfinite().all())
+
+        # Verify R1 penalty works cleanly with PQMF scales.
+        r1 = msd0_r1_penalty(disc_32, real)
+        self.assertIsNotNone(r1)
+        self.assertTrue(torch.isfinite(r1))
+
+        # Verify stride-4 aligned jitter for CoMBD intermediates.
+        gen = torch.Generator(device="cpu").manual_seed(7)
+        w_j, f_j, (j_f2, j_f4) = jitter_discriminator_pair(
+            real,
+            fake.detach(),
+            max_shift=DISC_JITTER_SHIFT,
+            generator=gen,
+            intermediates=(y_f2.detach(), y_f4.detach()),
+        )
+        self.assertEqual(w_j.size(-1), 12800 - DISC_JITTER_SHIFT)
+        self.assertEqual(f_j.size(-1), 12800 - DISC_JITTER_SHIFT)
+        self.assertEqual(j_f2.size(-1), (12800 - DISC_JITTER_SHIFT) // 2)
+        self.assertEqual(j_f4.size(-1), (12800 - DISC_JITTER_SHIFT) // 4)
 
     def test_convert_pretrain_loads_finetuneable_and_resets_specified_modules(self):
         cfg22 = _tiny_config(22000)
@@ -264,7 +319,39 @@ class ConvertPretrainTests(unittest.TestCase):
                 self.assertTrue(any(k.startswith("dec.") for k in reset_keys))
                 self.assertIn("emb_g.weight", reset_keys)
 
-                # Verify a full 32k forward + backward passes gradients into both loaded & reset parts.
+                # Verify CoMBD projections are active for 32 kHz full_msd HiFi-GAN
+                # and stripped cleanly when exporting inference checkpoints.
+                self.assertTrue(trainer.use_combd)
+                self.assertTrue(trainer.net_g.combd_projections)
+                self.assertEqual(len(trainer.net_g.dec.combd_projs), 2)
+                export_path = exp_dir / "exported_32k.pth"
+                extract_model(
+                    ckpt=trainer.net_g.state_dict(),
+                    sr=32000,
+                    name="exp32k",
+                    model_path=str(export_path),
+                    epoch=1,
+                    step=0,
+                    hps=cfg32,
+                    vocoder="HiFi-GAN",
+                    version="v2",
+                    export_dtype=torch.float32,
+                    verbose=False,
+                )
+                exported_weights = torch.load(
+                    export_path, map_location="cpu", weights_only=True
+                )["weight"]
+                self.assertFalse(
+                    any("combd_projs" in k for k in exported_weights),
+                    "Training-only combd_projs leaked into exported inference weights",
+                )
+                self.assertFalse(
+                    any("enc_q" in k for k in exported_weights),
+                    "Training-only enc_q leaked into exported inference weights",
+                )
+
+                # Verify a full 32k forward + CoMBD intermediates + backward passes
+                # gradients into loaded parts, reset parts, and both CoMBD projections.
                 frames = 45
                 phone = torch.randn(1, frames, cfg32.model.text_enc_hidden_dim)
                 lengths = torch.tensor([frames], dtype=torch.long)
@@ -272,23 +359,49 @@ class ConvertPretrainTests(unittest.TestCase):
                 pitchf = torch.full((1, frames), 200.0)
                 spec = torch.randn(1, cfg32.data.filter_length // 2 + 1, frames)
                 sid = torch.tensor([0], dtype=torch.long)
-                audio, _, _, _, (_, z_p, m_p, logs_p, _, logs_q) = trainer.net_g(
-                    phone, lengths, pitch, pitchf, spec, lengths, sid
+                audio, _, _, _, (_, z_p, m_p, logs_p, _, logs_q), (y_f2, y_f4) = (
+                    trainer.net_g(
+                        phone,
+                        lengths,
+                        pitch,
+                        pitchf,
+                        spec,
+                        lengths,
+                        sid,
+                        return_intermediates=True,
+                    )
                 )
                 self.assertEqual(audio.shape, (1, 1, cfg32.train.segment_size))
-                loss = audio.square().mean() + (z_p - m_p).square().mean() + logs_p.square().mean() + logs_q.square().mean()
+                self.assertEqual(y_f2.shape, (1, 1, cfg32.train.segment_size // 2))
+                self.assertEqual(y_f4.shape, (1, 1, cfg32.train.segment_size // 4))
+                loss = (
+                    audio.square().mean()
+                    + y_f2.square().mean()
+                    + y_f4.square().mean()
+                    + (z_p - m_p).square().mean()
+                    + logs_p.square().mean()
+                    + logs_q.square().mean()
+                )
                 loss.backward()
                 self.assertTrue(trainer.net_g.enc_p.emb_phone.weight.grad.isfinite().all())
                 self.assertGreater(trainer.net_g.enc_p.emb_phone.weight.grad.norm().item(), 0.0)
                 self.assertGreater(trainer.net_g.flow.flows[0].pre.weight.grad.norm().item(), 0.0)
                 self.assertGreater(trainer.net_g.enc_q.pre.weight.grad.norm().item(), 0.0)
                 self.assertGreater(trainer.net_g.dec.ups[0].bias.grad.norm().item(), 0.0)
+                self.assertGreater(trainer.net_g.dec.combd_projs[0].weight.grad.norm().item(), 0.0)
+                self.assertGreater(trainer.net_g.dec.combd_projs[1].weight.grad.norm().item(), 0.0)
                 self.assertGreater(trainer.net_g.emb_g.weight.grad.norm().item(), 0.0)
 
-                # Step both optimizers, save 32k checkpoints, and verify resume does NOT re-convert.
+                # Step both optimizers (using CoMBD intermediates), save 32k checkpoints,
+                # and verify resume does NOT re-convert.
                 trainer.optim_g.step()
                 real_wave = torch.randn(1, 1, cfg32.train.segment_size)
-                real_s, fake_s, _, _ = trainer.net_d(real_wave, audio.detach())
+                real_s, fake_s, _, _ = trainer.net_d(
+                    real_wave,
+                    audio.detach(),
+                    y_hat_intermediates=(y_f2.detach(), y_f4.detach()),
+                )
+                self.assertEqual(len(real_s), 13)
                 d_loss = discriminator_loss(real_s, fake_s, return_details=False)[0]
                 d_loss.backward()
                 trainer.optim_d.step()

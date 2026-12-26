@@ -109,7 +109,7 @@ def extract_model(
                     dtype=export_dtype if value.is_floating_point() else value.dtype,
                 )
                 for key, value in ckpt.items()
-                if "enc_q" not in key
+                if "enc_q" not in key and "combd_projs" not in key
             }
         )
         opt["config"] = [
