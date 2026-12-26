@@ -70,11 +70,14 @@ class Synthesizer(torch.nn.Module):
         super().__init__()
         self.segment_size = segment_size
         self.hop_length = math.prod(upsample_rates)
-        # One-second HiFi-GAN training targets get 100 ms of context on each side.
+        # One-second HiFi-GAN training targets (and the default 32 kHz 0.4 s
+        # target) get 100 ms of context on each side to hide zero-padding edges.
+        target_samples = segment_size * self.hop_length
+        use_decoder_context = vocoder == "HiFi-GAN" and (
+            target_samples == sr or (sr == 32000 and target_samples == 12800)
+        )
         self.context_frames = (
-            segment_size // 10
-            if vocoder == "HiFi-GAN" and segment_size * self.hop_length == sr
-            else 0
+            sr // (10 * self.hop_length) if use_decoder_context else 0
         )
         self.use_f0 = use_f0
         self.randomized = randomized
