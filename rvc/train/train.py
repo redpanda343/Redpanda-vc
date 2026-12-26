@@ -42,6 +42,7 @@ from rvc.train.mel_processing import (
 )
 from rvc.train.utils import (
     HParams,
+    _extend_appended_discriminators,
     load_checkpoint,
     load_wav_to_torch,
     plot_spectrogram_to_numpy,
@@ -67,6 +68,7 @@ MSD0_R1_GAMMA = 1.5e-3
 MSD0_R1_INTERVAL = 16
 UPSAMPLE_EO_WEIGHT = 4.0
 NYQUIST_MIRROR_WEIGHT = 40.0
+LOG1P_MRD_G_WARMUP_STEPS = 1000
 FP16_D_INIT_SCALE = 2048.0
 FP16_G_INIT_SCALE = 512.0
 FP16_MIN_SCALE = 1.0
@@ -977,9 +979,9 @@ def discriminator_checkpoint_info(checkpoint_path):
     num_scales = 3 if full_msd else 1
     if len(indices) == num_scales + 6:
         version = "v1"
-    elif len(indices) == num_scales + 8:
-        # V3 has five period branches followed by STFT kernels of width nine
-        # (single-band convs.0.* or multi-band band_convs.0.0.*).
+    elif len(indices) in (num_scales + 8, num_scales + 10):
+        # V3 has five period branches followed by three linear STFT MRD branches
+        # (and optionally two appended log1p MRD branches at 32 kHz) with width-9 kernels.
         prefixes = (
             f"discriminators.{num_scales + 5}.convs.0.",
             f"discriminators.{num_scales + 5}.band_convs.0.0.",
@@ -988,7 +990,12 @@ def discriminator_checkpoint_info(checkpoint_path):
             key.startswith(prefixes) and value.ndim == 4 and value.shape[-1] == 9
             for key, value in state.items()
         )
-        version = "v3" if has_stft else "v2"
+        if len(indices) == num_scales + 10:
+            version = "v3" if has_stft else None
+        else:
+            version = "v3" if has_stft else "v2"
+        if version is None:
+            return None
     else:
         return None
     return DiscriminatorInfo(version, full_msd)
@@ -1272,6 +1279,7 @@ class Trainer:
         self._disc_jitter_rng.manual_seed(int(config.train.seed) + int(rank))
         self._last_msd0_r1 = None
         self._last_nyquist_mirror = None
+        self.log1p_mrd_warmup_start = None
 
     def _apply_lr_overrides(self):
         if self.args.learning_rate is not None:
@@ -1788,6 +1796,21 @@ class Trainer:
                 if step is not None
                 else (epoch - 1) * len(self.sampler) + start_batch
             )
+            num_log1p = int(getattr(self.discriminator(), "num_log1p_mrd", 0))
+            if num_log1p > 0:
+                if d_extra.get("_appended_log1p_mrd"):
+                    self.log1p_mrd_warmup_start = self.global_step
+                    if self.rank == 0:
+                        print(
+                            f"Appended {num_log1p} log1p Multi-Band MRD branches to D; "
+                            f"warming up G weight 0 -> 1 over {LOG1P_MRD_G_WARMUP_STEPS} steps "
+                            f"(steps {self.global_step}..{self.global_step + LOG1P_MRD_G_WARMUP_STEPS})."
+                        )
+                else:
+                    saved_start = d_extra.get("log1p_mrd_warmup_start")
+                    self.log1p_mrd_warmup_start = (
+                        int(saved_start) if saved_start is not None else None
+                    )
             self._disc_jitter_rng.manual_seed(
                 int(self.config.train.seed)
                 + int(self.rank)
@@ -1806,6 +1829,8 @@ class Trainer:
         )
         if not convert:
             self.load_pretrained(self.net_d, self.args.pretrained_d, "D")
+        if int(getattr(self.discriminator(), "num_log1p_mrd", 0)) > 0:
+            self.log1p_mrd_warmup_start = 0
         return 1, 0, {}
 
     def _restore_grad_scaler(self, scaler, state_dict, label, init_scale):
@@ -2006,6 +2031,14 @@ class Trainer:
                 else:
                     for key in [k for k in ckpt if "combd_projs" in k]:
                         del ckpt[key]
+            elif label == "D":
+                if _extend_appended_discriminators(ckpt, target) and getattr(
+                    self, "rank", 0
+                ) == 0:
+                    print(
+                        f"Initialized {target.num_log1p_mrd} appended log1p Multi-Band MRD "
+                        f"branches from scratch for {os.path.basename(path)}."
+                    )
             target.load_state_dict(ckpt)
             del ckpt
         except Exception as e:
@@ -2385,6 +2418,23 @@ class Trainer:
             self._last_msd0_r1 = r1.detach()
         return adv_loss, r1
 
+    def log1p_mrd_g_weight(self):
+        """Linearly ramp G loss weight (0 -> 1 over LOG1P_MRD_G_WARMUP_STEPS) for log1p MRD branches."""
+        num_log1p = int(getattr(self.discriminator(), "num_log1p_mrd", 0))
+        if num_log1p <= 0 or self.log1p_mrd_warmup_start is None:
+            return 1.0
+        elapsed = max(0, int(self.global_step) - int(self.log1p_mrd_warmup_start))
+        return min(1.0, elapsed / float(LOG1P_MRD_G_WARMUP_STEPS))
+
+    def generator_branch_weights(self, num_outputs):
+        num_log1p = int(getattr(self.discriminator(), "num_log1p_mrd", 0))
+        if num_log1p <= 0:
+            return None
+        w_log1p = self.log1p_mrd_g_weight()
+        if w_log1p >= 1.0:
+            return None
+        return [1.0] * (num_outputs - num_log1p) + [w_log1p] * num_log1p
+
     def generator_objective(self, generated, frame_count, clip_weight):
         (
             wave,
@@ -2425,8 +2475,9 @@ class Trainer:
                 _, fake, fmap_r, fmap_g = self.net_d_for_generator(wave_d, y_hat_d)
 
         loss_kl = kl_loss(z_p, logs_q, m_p, logs_p, z_mask, frame_count) * self.config.train.c_kl
-        loss_fm = feature_loss(fmap_r, fmap_g)
-        loss_gen = generator_loss(fake)[0]
+        branch_weights = self.generator_branch_weights(len(fake))
+        loss_fm = feature_loss(fmap_r, fmap_g, branch_weights=branch_weights)
+        loss_gen = generator_loss(fake, branch_weights=branch_weights)[0]
         loss_eo = upsample_anti_imaging_loss(self.generator())
         if loss_eo is not None:
             loss_eo = loss_eo * UPSAMPLE_EO_WEIGHT
@@ -2867,9 +2918,12 @@ class Trainer:
             generator_extra["ema"] = self.ema.state_dict()
         if self.lr_schedule is not None:
             generator_extra["lr_schedule"] = self.lr_schedule
+        discriminator_extra = {"step": self.global_step}
+        if self.log1p_mrd_warmup_start is not None:
+            discriminator_extra["log1p_mrd_warmup_start"] = self.log1p_mrd_warmup_start
         paths = []
         for prefix, net, optimizer, scaler, extra in (
-            ("D", self.net_d, self.optim_d, self.scaler_d, {"step": self.global_step}),
+            ("D", self.net_d, self.optim_d, self.scaler_d, discriminator_extra),
             ("G", self.net_g, self.optim_g, self.scaler_g, generator_extra),
         ):
             path = os.path.join(args.experiment_dir, f"{prefix}_{suffix}.pth")

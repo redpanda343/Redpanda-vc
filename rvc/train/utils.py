@@ -137,11 +137,74 @@ def _adapt_optimizer_state(optimizer_state, optimizer, model, reset_state=False)
                     saved_groups, current_groups, old_state, param_to_old_id, overrides
                 )
 
+    if len(saved_groups) == len(current_groups) and all(
+        len(sg["params"]) <= len(cg["params"])
+        for sg, cg in zip(saved_groups, current_groups)
+    ) and any(
+        len(sg["params"]) < len(cg["params"])
+        for sg, cg in zip(saved_groups, current_groups)
+    ):
+        # Appended submodule branches (e.g., new trailing log1p MRD branches):
+        # preserve AdamW moments for every existing prefix parameter whose shape
+        # matches, and initialize only newly appended parameters fresh.
+        shapes_match = True
+        for sg, cg in zip(saved_groups, current_groups):
+            for old_id, param in zip(sg["params"], cg["params"]):
+                st = old_state.get(old_id)
+                if isinstance(st, dict):
+                    buf = st.get("exp_avg")
+                    if torch.is_tensor(buf) and tuple(buf.shape) != tuple(param.shape):
+                        shapes_match = False
+                        break
+            if not shapes_match:
+                break
+        if shapes_match:
+            new_groups = []
+            new_state = {}
+            next_id = 0
+            for sg, cg in zip(saved_groups, current_groups):
+                group_ids = []
+                n_old = len(sg["params"])
+                for idx in range(len(cg["params"])):
+                    group_ids.append(next_id)
+                    if idx < n_old:
+                        old_id = sg["params"][idx]
+                        if old_id in old_state:
+                            new_state[next_id] = old_state[old_id]
+                    next_id += 1
+                merged = dict(sg, **overrides)
+                if "lr_role" in cg:
+                    merged["lr_role"] = cg["lr_role"]
+                merged["params"] = group_ids
+                new_groups.append(merged)
+            return dict(optimizer_state, state=new_state, param_groups=new_groups)
+
     return dict(
         optimizer_state,
         state=old_state,
         param_groups=[dict(group, **overrides) for group in saved_groups],
     )
+
+
+def _extend_appended_discriminators(saved_state_dict, target):
+    """Fill missing weights strictly for appended trailing log1p MRD branches."""
+    num_log1p = int(getattr(target, "num_log1p_mrd", 0))
+    discs = getattr(target, "discriminators", None)
+    if num_log1p <= 0 or discs is None:
+        return False
+    total = len(discs)
+    start_idx = total - num_log1p
+    allowed_prefixes = tuple(f"discriminators.{i}." for i in range(start_idx, total))
+    target_state = target.state_dict()
+    missing = [key for key in target_state.keys() if key not in saved_state_dict]
+    unexpected = [key for key in saved_state_dict if key not in target_state]
+    if not missing or unexpected:
+        return False
+    if not all(key.startswith(allowed_prefixes) for key in missing):
+        return False
+    for key in missing:
+        saved_state_dict[key] = target_state[key].detach().cpu().clone()
+    return True
 
 
 def _extend_speaker_rows(checkpoint, target):
@@ -192,6 +255,7 @@ def load_checkpoint(checkpoint_path, model, optimizer=None, load_opt=1, reset_st
 
     target = model.module if hasattr(model, "module") else model
     saved_state_dict = checkpoint_dict["model"]
+    appended_log1p_mrd = _extend_appended_discriminators(saved_state_dict, target)
     model_keys = target.state_dict().keys()
     missing = [key for key in model_keys if key not in saved_state_dict]
     unexpected = [key for key in saved_state_dict if key not in model_keys]
@@ -223,17 +287,21 @@ def load_checkpoint(checkpoint_path, model, optimizer=None, load_opt=1, reset_st
                     extra = value.new_zeros((len(weight) - len(value), weight.shape[1]))
                     state[key] = torch.cat((value, extra))
 
+    extra_out = {
+        key: value
+        for key, value in checkpoint_dict.items()
+        if key not in ("model", "optimizer", "iteration", "learning_rate", "scaler")
+    }
+    if appended_log1p_mrd:
+        extra_out["_appended_log1p_mrd"] = True
+
     return (
         model,
         optimizer,
         checkpoint_dict.get("learning_rate", 0),
         checkpoint_dict["iteration"],
         checkpoint_dict.get("scaler", {}),
-        {
-            key: value
-            for key, value in checkpoint_dict.items()
-            if key not in ("model", "optimizer", "iteration", "learning_rate", "scaler")
-        },
+        extra_out,
     )
 
 

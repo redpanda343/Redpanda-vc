@@ -1,19 +1,32 @@
 import torch
 
 
-def feature_loss(fmap_r, fmap_g):
+def feature_loss(fmap_r, fmap_g, branch_weights=None):
     """
     Compute the feature loss between reference and generated feature maps.
 
     Args:
         fmap_r (list of torch.Tensor): List of reference feature maps.
         fmap_g (list of torch.Tensor): List of generated feature maps.
+        branch_weights (sequence of float, optional): Optional per-branch weights.
     """
-    return 2 * sum(
-        torch.mean(torch.abs(rl.detach().float() - gl.float()))
-        for dr, dg in zip(fmap_r, fmap_g)
-        for rl, gl in zip(dr, dg)
-    )
+    if branch_weights is None:
+        return 2 * sum(
+            torch.mean(torch.abs(rl.detach().float() - gl.float()))
+            for dr, dg in zip(fmap_r, fmap_g)
+            for rl, gl in zip(dr, dg)
+        )
+    loss = 0
+    for dr, dg, weight in zip(fmap_r, fmap_g, branch_weights):
+        w = float(weight)
+        if w == 0.0:
+            continue
+        branch_sum = sum(
+            torch.mean(torch.abs(rl.detach().float() - gl.float()))
+            for rl, gl in zip(dr, dg)
+        )
+        loss = loss + (2.0 * w) * branch_sum
+    return loss
 
 
 def discriminator_loss(disc_real_outputs, disc_generated_outputs, *, return_details=True):
@@ -40,19 +53,30 @@ def discriminator_loss(disc_real_outputs, disc_generated_outputs, *, return_deta
     return loss, r_losses, g_losses
 
 
-def generator_loss(disc_outputs):
+def generator_loss(disc_outputs, branch_weights=None):
     """
     Compute the generator loss based on discriminator outputs.
 
     Args:
         disc_outputs (list of torch.Tensor): List of discriminator outputs for generated samples.
+        branch_weights (sequence of float, optional): Optional per-branch weights.
     """
     loss = 0
     gen_losses = []
-    for dg in disc_outputs:
-        l = torch.mean((1 - dg.float()) ** 2)
-        gen_losses.append(l)
-        loss += l
+    if branch_weights is None:
+        for dg in disc_outputs:
+            l = torch.mean((1 - dg.float()) ** 2)
+            gen_losses.append(l)
+            loss += l
+    else:
+        for dg, weight in zip(disc_outputs, branch_weights):
+            w = float(weight)
+            if w == 0.0:
+                gen_losses.append(dg.new_zeros((), dtype=torch.float32))
+                continue
+            l = torch.mean((1 - dg.float()) ** 2) * w
+            gen_losses.append(l)
+            loss += l
 
     return loss, gen_losses
 

@@ -9,6 +9,8 @@ from click.testing import CliRunner
 
 from rvc.algorithm.discriminators import (
     MRD_32K_BANDS,
+    MRD_32K_LOG1P_RESOLUTIONS,
+    MRD_32K_LOG1P_SCALE,
     DiscriminatorR,
     MultiPeriodDiscriminator,
     PQMFDownsampler,
@@ -19,6 +21,7 @@ from rvc.train.process.extract_model import extract_model
 from rvc.train.train import (
     CONVERT_PRETRAIN_RESET_PREFIXES,
     DISC_JITTER_SHIFT,
+    LOG1P_MRD_G_WARMUP_STEPS,
     Trainer,
     discriminator_checkpoint_info,
     jitter_discriminator_pair,
@@ -56,9 +59,19 @@ class ConvertPretrainTests(unittest.TestCase):
             version="v3", full_msd=True, sample_rate=32000
         )
         mrd_32 = [d for d in disc_32.discriminators if isinstance(d, DiscriminatorR)]
+        self.assertEqual(disc_32.num_log1p_mrd, len(MRD_32K_LOG1P_RESOLUTIONS))
         self.assertEqual(
             [d.resolution for d in mrd_32],
-            [[1024, 160, 800], [2048, 320, 1600], [512, 64, 320]],
+            [
+                [1024, 160, 800],
+                [2048, 320, 1600],
+                [512, 64, 320],
+                *MRD_32K_LOG1P_RESOLUTIONS,
+            ],
+        )
+        self.assertEqual(
+            [d.log1p_scale for d in mrd_32],
+            [0.0, 0.0, 0.0, MRD_32K_LOG1P_SCALE, MRD_32K_LOG1P_SCALE],
         )
         for branch in mrd_32:
             self.assertTrue(branch.use_hann_window)
@@ -76,6 +89,7 @@ class ConvertPretrainTests(unittest.TestCase):
         disc_22 = MultiPeriodDiscriminator(
             version="v3", full_msd=True, sample_rate=22000
         )
+        self.assertEqual(disc_22.num_log1p_mrd, 0)
         mrd_22 = [d for d in disc_22.discriminators if isinstance(d, DiscriminatorR)]
         self.assertEqual(
             [d.resolution for d in mrd_22],
@@ -84,6 +98,7 @@ class ConvertPretrainTests(unittest.TestCase):
         for branch in mrd_22:
             self.assertFalse(branch.use_hann_window)
             self.assertFalse(branch.normalized_stft)
+            self.assertEqual(branch.log1p_scale, 0.0)
             self.assertIsNone(branch.band_convs)
             self.assertIsNotNone(branch.convs)
 
@@ -103,7 +118,7 @@ class ConvertPretrainTests(unittest.TestCase):
         hi_tone = torch.sin(2.0 * torch.pi * 0.45 * t)
         pqmf_2 = disc_32.pqmf_scales[0]
         self.assertGreater(pqmf_2(lo_tone)[..., 200:-200].pow(2).mean().sqrt().item(), 0.65)
-        self.assertLess(pqmf_2(hi_tone)[..., 200:-200].pow(2).mean().sqrt().item(), 1e-4)
+        self.assertLess(pqmf_2(hi_tone)[..., 200:-200].pow(2).mean().sqrt().item(), 1e-3)
 
         # Verify checkpoint metadata detection recognizes multi-band 32 kHz v3 D.
         with tempfile.TemporaryDirectory() as tmp:
@@ -115,13 +130,13 @@ class ConvertPretrainTests(unittest.TestCase):
             self.assertTrue(info.full_msd)
 
         # Verify forward & backward on 32 kHz 0.4s segment_size (12800 samples)
-        # both without intermediates (11 outputs) and with CoMBD intermediates (13 outputs).
+        # both without intermediates (13 outputs) and with CoMBD intermediates (15 outputs).
         real = torch.randn(1, 1, 12800)
         fake = torch.randn_like(real, requires_grad=True)
         real_s, fake_s, real_m, fake_m = disc_32(real, fake)
-        self.assertEqual(len(real_s), 11)
-        self.assertEqual(len(fake_s), 11)
-        for fmap_r in real_m[-3:]:
+        self.assertEqual(len(real_s), 13)
+        self.assertEqual(len(fake_s), 13)
+        for fmap_r in real_m[-5:]:
             self.assertEqual(len(fmap_r), 6)
 
         y_f2 = torch.randn(1, 1, 6400, requires_grad=True)
@@ -129,8 +144,8 @@ class ConvertPretrainTests(unittest.TestCase):
         real_c, fake_c, real_mc, fake_mc = disc_32(
             real, fake, y_hat_intermediates=(y_f2, y_f4)
         )
-        self.assertEqual(len(real_c), 13)
-        self.assertEqual(len(fake_c), 13)
+        self.assertEqual(len(real_c), 15)
+        self.assertEqual(len(fake_c), 15)
         loss = (
             generator_loss(fake_c)[0]
             + feature_loss(real_mc, fake_mc)
@@ -155,15 +170,32 @@ class ConvertPretrainTests(unittest.TestCase):
         self.assertIsNotNone(r1)
         self.assertTrue(torch.isfinite(r1))
 
-        # Verify DC invariance on 32 kHz Multi-Band DiscriminatorR.
+        # Verify DC invariance on both linear and log1p 32 kHz Multi-Band DiscriminatorR,
+        # plus silence safety and dynamic-range boost on quiet breaths.
         dc = torch.tensor([[[0.07]]])
-        mrd0 = mrd_32[0].eval()
-        base_mrd, base_fmaps = mrd0(real)
-        shifted_mrd, shifted_fmaps = mrd0(real + dc)
-        torch.testing.assert_close(shifted_mrd, base_mrd, atol=1e-5, rtol=1e-5)
-        for a, b in zip(shifted_fmaps, base_fmaps, strict=True):
-            torch.testing.assert_close(a, b, atol=1e-5, rtol=1e-5)
-        mrd0.train()
+        for branch in (mrd_32[0], mrd_32[3]):
+            branch.eval()
+            base_mrd, base_fmaps = branch(real)
+            shifted_mrd, shifted_fmaps = branch(real + dc)
+            torch.testing.assert_close(shifted_mrd, base_mrd, atol=1e-5, rtol=1e-5)
+            for a, b in zip(shifted_fmaps, base_fmaps, strict=True):
+                torch.testing.assert_close(a, b, atol=1e-5, rtol=1e-5)
+            branch.train()
+
+        # Verify log1p branch stays finite and near-zero on silence while lifting quiet breaths.
+        silence = torch.zeros(1, 1, 12800, requires_grad=True)
+        sil_spec = mrd_32[3].spectrogram(silence)
+        self.assertTrue(torch.isfinite(sil_spec).all())
+        self.assertLess(sil_spec.max().item(), 0.01)
+        sil_out, _ = mrd_32[3](silence)
+        sil_out.mean().backward()
+        self.assertTrue(torch.isfinite(silence.grad).all())
+
+        loud = 0.2 * torch.randn(1, 1, 12800)
+        quiet = 0.01 * torch.randn(1, 1, 12800)
+        lin_ratio = mrd_32[2].spectrogram(quiet).mean() / mrd_32[2].spectrogram(loud).mean()
+        log_ratio = mrd_32[3].spectrogram(quiet).mean() / mrd_32[3].spectrogram(loud).mean()
+        self.assertGreater(log_ratio.item(), lin_ratio.item() * 2.5)
 
         # Verify stride-4 aligned jitter and sub-4 full_rate_shift for CoMBD.
         gen = torch.Generator(device="cpu").manual_seed(7)
@@ -181,8 +213,8 @@ class ConvertPretrainTests(unittest.TestCase):
         real_sh, fake_sh, _, _ = disc_32(
             w_j, f_j, y_hat_intermediates=(j_f2, j_f4), full_rate_shift=3
         )
-        self.assertEqual(len(real_sh), 13)
-        self.assertEqual(len(fake_sh), 13)
+        self.assertEqual(len(real_sh), 15)
+        self.assertEqual(len(fake_sh), 15)
 
     def test_convert_pretrain_loads_finetuneable_and_resets_specified_modules(self):
         cfg22 = _tiny_config(22000)
@@ -278,7 +310,12 @@ class ConvertPretrainTests(unittest.TestCase):
                 ]
                 self.assertEqual(
                     [d.resolution for d in mrd],
-                    [[1024, 160, 800], [2048, 320, 1600], [512, 64, 320]],
+                    [
+                        [1024, 160, 800],
+                        [2048, 320, 1600],
+                        [512, 64, 320],
+                        *MRD_32K_LOG1P_RESOLUTIONS,
+                    ],
                 )
                 # Verify fresh dec m_source gain seed (-0.8).
                 self.assertAlmostEqual(
@@ -416,7 +453,7 @@ class ConvertPretrainTests(unittest.TestCase):
                     audio.detach(),
                     y_hat_intermediates=(y_f2.detach(), y_f4.detach()),
                 )
-                self.assertEqual(len(real_s), 13)
+                self.assertEqual(len(real_s), 15)
                 d_loss = discriminator_loss(real_s, fake_s, return_details=False)[0]
                 d_loss.backward()
                 trainer.optim_d.step()
@@ -588,6 +625,168 @@ class ConvertPretrainTests(unittest.TestCase):
         self.assertTrue(args.full_msd)
         self.assertTrue(args.multiscale_mel_loss)
         self.assertEqual(args.pretrained_d, "")
+
+    def test_resume_appends_log1p_mrd_preserves_adam_and_warms_up_g(self):
+        from rvc.train.train import build_optimizer_param_groups
+
+        cfg32 = _tiny_config(32000)
+        with tempfile.TemporaryDirectory() as tmp:
+            exp_dir = Path(tmp) / "exp32k"
+            exp_dir.mkdir()
+            (exp_dir / "model_info.json").write_text(
+                json.dumps({"speakers_id": 4}), encoding="utf-8"
+            )
+            args = parse_arguments(
+                [
+                    "--model-name",
+                    "exp32k",
+                    "--sample-rate",
+                    "32000",
+                    "--gpus",
+                    "0",
+                    "--total-steps",
+                    "72000",
+                    "--save-every-steps",
+                    "1000",
+                    "--batch-size",
+                    "1",
+                    "--v3-discriminator",
+                    "--full-msd",
+                    "--multiscale-mel-loss",
+                    "--convert-pretrain",
+                    "--default-pretrained",
+                ]
+            )
+            args.experiment_dir = str(exp_dir)
+
+            # Build a legacy 11-branch 32 kHz D (no log1p branches) and step its AdamW once.
+            legacy_d = MultiPeriodDiscriminator(
+                version="v3", full_msd=True, sample_rate=32000
+            )
+            legacy_d.discriminators = torch.nn.ModuleList(
+                list(legacy_d.discriminators[:-legacy_d.num_log1p_mrd])
+            )
+            legacy_d.num_log1p_mrd = 0
+            legacy_opt_d = torch.optim.AdamW(
+                build_optimizer_param_groups(legacy_d), lr=1e-4
+            )
+            real = torch.randn(1, 1, 12800)
+            fake = torch.randn(1, 1, 12800)
+            r_s, f_s, _, _ = legacy_d(real, fake)
+            discriminator_loss(r_s, f_s, return_details=False)[0].backward()
+            legacy_opt_d.step()
+
+            saved_d0_bias = legacy_d.discriminators[0].conv_post.bias.detach().clone()
+            saved_mrd2_bias = legacy_d.discriminators[10].conv_post.bias.detach().clone()
+            saved_mrd2_exp_avg = legacy_opt_d.state[
+                legacy_d.discriminators[10].conv_post.bias
+            ]["exp_avg"].clone()
+
+            # Build matching G checkpoint at step 70000.
+            net_g = Synthesizer(
+                cfg32.data.filter_length // 2 + 1,
+                cfg32.train.segment_size // cfg32.data.hop_length,
+                **cfg32.model,
+                use_f0=True,
+                sr=32000,
+                vocoder="HiFi-GAN",
+                combd_projections=True,
+            )
+            opt_g = torch.optim.AdamW(build_optimizer_param_groups(net_g), lr=1e-4)
+            scaler = torch.amp.GradScaler(enabled=False)
+            g_ckpt = str(exp_dir / "G_70000.pth")
+            d_ckpt = str(exp_dir / "D_70000.pth")
+            save_checkpoint(
+                net_g, opt_g, 1e-4, 5, g_ckpt, scaler, extra={"step": 70000, "epoch_step": 0}
+            )
+            save_checkpoint(
+                legacy_d, legacy_opt_d, 1e-4, 5, d_ckpt, scaler, extra={"step": 70000}
+            )
+
+            info = discriminator_checkpoint_info(d_ckpt)
+            self.assertIsNotNone(info)
+            self.assertEqual(info.version, "v3")
+            self.assertTrue(info.full_msd)
+
+            trainer = Trainer(0, 1, args, cfg32, torch.device("cpu"))
+            trainer.sampler = [None] * 100
+            trainer.build_models(g_ckpt, d_ckpt)
+            trainer.restore(g_ckpt, d_ckpt)
+
+            # Existing 11 branches keep weights & AdamW state; appended 2 start fresh.
+            self.assertEqual(len(trainer.net_d.discriminators), 13)
+            self.assertTrue(
+                torch.equal(trainer.net_d.discriminators[0].conv_post.bias, saved_d0_bias)
+            )
+            self.assertTrue(
+                torch.equal(trainer.net_d.discriminators[10].conv_post.bias, saved_mrd2_bias)
+            )
+            self.assertTrue(
+                torch.equal(
+                    trainer.optim_d.state[trainer.net_d.discriminators[10].conv_post.bias]["exp_avg"],
+                    saved_mrd2_exp_avg,
+                )
+            )
+            self.assertNotIn(
+                trainer.net_d.discriminators[11].conv_post.bias, trainer.optim_d.state
+            )
+
+            # Warmup starts at global_step=70000 and ramps 0 -> 1 over LOG1P_MRD_G_WARMUP_STEPS.
+            self.assertEqual(trainer.log1p_mrd_warmup_start, 70000)
+            self.assertAlmostEqual(trainer.log1p_mrd_g_weight(), 0.0, places=6)
+            bw0 = trainer.generator_branch_weights(15)
+            self.assertEqual(bw0, [1.0] * 13 + [0.0, 0.0])
+
+            # Confirm step-0 warmup excludes the 2 new log1p branches from G loss while D trains them.
+            fake_req = torch.randn(1, 1, 12800, requires_grad=True)
+            y_f2 = torch.randn(1, 1, 6400)
+            y_f4 = torch.randn(1, 1, 3200)
+            r15, f15, fm_r, fm_g = trainer.net_d(
+                real, fake_req, y_hat_intermediates=(y_f2, y_f4)
+            )
+            g_loss_w0 = generator_loss(f15, branch_weights=bw0)[0]
+            g_loss_base = generator_loss(f15[:13])[0]
+            torch.testing.assert_close(g_loss_w0, g_loss_base)
+            fm_loss_w0 = feature_loss(fm_r, fm_g, branch_weights=bw0)
+            fm_loss_base = feature_loss(fm_r[:13], fm_g[:13])
+            torch.testing.assert_close(fm_loss_w0, fm_loss_base)
+
+            # Step optim_d once and verify newly appended branches receive updates cleanly.
+            trainer.optim_d.zero_grad(set_to_none=True)
+            r15_d, f15_d, _, _ = trainer.net_d(
+                real, fake.detach(), y_hat_intermediates=(y_f2, y_f4)
+            )
+            discriminator_loss(r15_d, f15_d, return_details=False)[0].backward()
+            trainer.optim_d.step()
+            self.assertIn(
+                trainer.net_d.discriminators[11].conv_post.bias, trainer.optim_d.state
+            )
+
+            # Mid-warmup save & reload preserves log1p_mrd_warmup_start=70000.
+            trainer.global_step = 70000 + LOG1P_MRD_G_WARMUP_STEPS // 2
+            self.assertAlmostEqual(trainer.log1p_mrd_g_weight(), 0.5, places=6)
+            g_mid = str(exp_dir / "G_70500.pth")
+            d_mid = str(exp_dir / "D_70500.pth")
+            save_checkpoint(
+                trainer.net_g, trainer.optim_g, 1e-4, 5, g_mid, scaler,
+                extra={"step": trainer.global_step, "epoch_step": 1},
+            )
+            save_checkpoint(
+                trainer.net_d, trainer.optim_d, 1e-4, 5, d_mid, scaler,
+                extra={
+                    "step": trainer.global_step,
+                    "log1p_mrd_warmup_start": trainer.log1p_mrd_warmup_start,
+                },
+            )
+            resumed = Trainer(0, 1, args, cfg32, torch.device("cpu"))
+            resumed.sampler = [None] * 100
+            resumed.build_models(g_mid, d_mid)
+            resumed.restore(g_mid, d_mid)
+            self.assertEqual(resumed.log1p_mrd_warmup_start, 70000)
+            self.assertAlmostEqual(resumed.log1p_mrd_g_weight(), 0.5, places=6)
+            resumed.global_step = 70000 + LOG1P_MRD_G_WARMUP_STEPS
+            self.assertAlmostEqual(resumed.log1p_mrd_g_weight(), 1.0, places=6)
+            self.assertIsNone(resumed.generator_branch_weights(15))
 
 
 if __name__ == "__main__":

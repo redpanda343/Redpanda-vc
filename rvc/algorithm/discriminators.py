@@ -12,6 +12,12 @@ from rvc.algorithm.residuals import LRELU_SLOPE
 # 0-1.6, 1.6-4.0, 4.0-8.0 (breaths/sibilants), 8.0-12.0 (air), 12.0-16.0 kHz (top air/aliasing).
 MRD_32K_BANDS = ((0.0, 0.1), (0.1, 0.25), (0.25, 0.5), (0.5, 0.75), (0.75, 1.0))
 
+# Appended log1p(k * mag) Multi-Band MRD branches for 32 kHz quiet breath / inhale texture.
+# Under normalized=True STFT, k=100 lifts -42 dB breaths next to loud vowels while keeping
+# -90 dB silence near 0 (~0.003).
+MRD_32K_LOG1P_RESOLUTIONS = ([512, 64, 320], [1024, 160, 800])
+MRD_32K_LOG1P_SCALE = 100.0
+
 # Avocodo (arXiv:2206.13404, Table 6) PQMF parameters for Fs/2 (N=2) and Fs/4 (N=4) downsampling.
 COMBD_PQMF_SPECS = (
     (2, 256, 0.25, 10.0),
@@ -100,6 +106,7 @@ class MultiPeriodDiscriminator(torch.nn.Module):
 
         self.sample_rate = int(sample_rate)
         mrd_kwargs = {}
+        log1p_resolutions = []
         if version == "v1":
             periods = [2, 3, 5, 7, 11, 17]
             resolutions = []
@@ -115,6 +122,7 @@ class MultiPeriodDiscriminator(torch.nn.Module):
                     "use_hann_window": True,
                     "normalized_stft": True,
                 }
+                log1p_resolutions = list(MRD_32K_LOG1P_RESOLUTIONS)
             else:
                 resolutions = [[1024, 120, 600], [2048, 220, 1100], [512, 50, 240]]
 
@@ -127,6 +135,7 @@ class MultiPeriodDiscriminator(torch.nn.Module):
         else:
             scales = [DiscriminatorS()]
         self.num_scales = len(scales)
+        self.num_log1p_mrd = len(log1p_resolutions)
         if self.use_pqmf_scales:
             self.scale_pool = None
             self.pqmf_scales = torch.nn.ModuleList(
@@ -142,6 +151,10 @@ class MultiPeriodDiscriminator(torch.nn.Module):
             scales
             + [DiscriminatorP(p) for p in periods]
             + [DiscriminatorR(r, **mrd_kwargs) for r in resolutions]
+            + [
+                DiscriminatorR(r, log1p_scale=MRD_32K_LOG1P_SCALE, **mrd_kwargs)
+                for r in log1p_resolutions
+            ]
         )
 
     def _run_sub_discriminator(self, d, y, y_hat):
@@ -460,6 +473,7 @@ class DiscriminatorR(torch.nn.Module):
         bands=None,
         use_hann_window: bool = False,
         normalized_stft: bool = False,
+        log1p_scale: float = 0.0,
     ):
         super().__init__()
 
@@ -467,6 +481,7 @@ class DiscriminatorR(torch.nn.Module):
         self.lrelu_slope = 0.1
         self.use_hann_window = bool(use_hann_window)
         self.normalized_stft = bool(normalized_stft)
+        self.log1p_scale = float(log1p_scale)
         self.bands = tuple(bands) if bands is not None else None
 
         win_length = resolution[2]
@@ -546,6 +561,9 @@ class DiscriminatorR(torch.nn.Module):
                 return_complex=True,
             )
 
-            mag = torch.sqrt(x.real.pow(2) + x.imag.pow(2) + 1e-6)  # [B, F, TT]
+            eps = 1e-9 if self.log1p_scale > 0.0 else 1e-6
+            mag = torch.sqrt(x.real.pow(2) + x.imag.pow(2) + eps)  # [B, F, TT]
+            if self.log1p_scale > 0.0:
+                mag = torch.log1p(self.log1p_scale * mag)
 
         return mag
