@@ -105,14 +105,6 @@ def mel_spectrogram_torch(
     return melspec
 
 
-def compute_window_length(n_mels: int, sample_rate: int):
-    f_min = 0
-    f_max = sample_rate / 2
-    window_length_seconds = 8 * n_mels / (f_max - f_min)
-    window_length = int(window_length_seconds * sample_rate)
-    return 2 ** (window_length.bit_length() - 1)
-
-
 def _slaney_mel_center_freqs(
     n_mels: int, sample_rate: int, device: torch.device
 ) -> torch.Tensor:

@@ -64,7 +64,6 @@ class Synthesizer(torch.nn.Module):
         vocoder: str = "HiFi-GAN",
         randomized: bool = True,
         checkpointing: bool = False,
-        combd_projections: bool = False,
         **kwargs,
     ):
         super().__init__()
@@ -80,9 +79,6 @@ class Synthesizer(torch.nn.Module):
         self.use_f0 = use_f0
         self.randomized = randomized
         self.text_dropout = p_dropout
-        self.combd_projections = bool(
-            combd_projections and use_f0 and vocoder == "HiFi-GAN"
-        )
 
         def text_encoder(features):
             return TextEncoder(
@@ -120,7 +116,6 @@ class Synthesizer(torch.nn.Module):
                     gin_channels=gin_channels,
                     sr=sr,
                     checkpointing=checkpointing,
-                    combd_projections=self.combd_projections,
                 )
         else:
             if vocoder == "RefineGAN":
@@ -168,7 +163,7 @@ class Synthesizer(torch.nn.Module):
         self.remove_weight_norm()
         return self
 
-    def _decode_segment(self, z, lengths, pitchf, g, return_intermediates: bool = False):
+    def _decode_segment(self, z, lengths, pitchf, g):
         context = self.context_frames
         if context:
             extra = lengths - self.segment_size
@@ -186,28 +181,13 @@ class Synthesizer(torch.nn.Module):
             if self.use_f0:
                 pitchf = slice_segments(pitchf, ids, self.segment_size, 2)
 
-        want_intermediates = bool(return_intermediates and self.combd_projections)
-        intermediates = None
         if self.use_f0:
-            if want_intermediates:
-                audio, y_f2, y_f4 = self.dec(
-                    z_slice, pitchf, g=g, return_intermediates=True
-                )
-                intermediates = (y_f2, y_f4)
-            else:
-                audio = self.dec(z_slice, pitchf, g=g)
+            audio = self.dec(z_slice, pitchf, g=g)
         else:
             audio = self.dec(z_slice, g=g)
         if context:
             trim = context * self.hop_length
             audio = audio[..., trim:-trim].contiguous()
-            if intermediates is not None:
-                intermediates = (
-                    intermediates[0][..., trim // 2 : -(trim // 2)].contiguous(),
-                    intermediates[1][..., trim // 4 : -(trim // 4)].contiguous(),
-                )
-        if return_intermediates:
-            return audio, ids, intermediates
         return audio, ids
 
     @torch.no_grad()
@@ -220,15 +200,12 @@ class Synthesizer(torch.nn.Module):
         spec,
         lengths,
         sid,
-        return_intermediates: bool = False,
     ):
         g = self.emb_g(sid).unsqueeze(-1)
         if self.training and self.text_dropout:
             self.enc_p(phone, pitch, phone_lengths)
         z, _, _, _ = self.enc_q(spec, lengths, g=g)
-        return self._decode_segment(
-            z, lengths, pitchf, g, return_intermediates=return_intermediates
-        )
+        return self._decode_segment(z, lengths, pitchf, g)
 
     def forward(
         self,
@@ -239,7 +216,6 @@ class Synthesizer(torch.nn.Module):
         y: Optional[torch.Tensor] = None,
         y_lengths: Optional[torch.Tensor] = None,
         ds: Optional[torch.Tensor] = None,
-        return_intermediates: bool = False,
     ):
         g = self.emb_g(ds).unsqueeze(-1)
         m_p, logs_p, x_mask = self.enc_p(phone, pitch, phone_lengths)
@@ -248,49 +224,14 @@ class Synthesizer(torch.nn.Module):
             z, m_q, logs_q, y_mask = self.enc_q(y, y_lengths, g=g)
             z_p = self.flow(z, y_mask, g=g)
             if self.randomized:
-                if return_intermediates:
-                    o, ids_slice, intermediates = self._decode_segment(
-                        z, y_lengths, pitchf, g, return_intermediates=True
-                    )
-                    return (
-                        o,
-                        ids_slice,
-                        x_mask,
-                        y_mask,
-                        (z, z_p, m_p, logs_p, m_q, logs_q),
-                        intermediates,
-                    )
                 o, ids_slice = self._decode_segment(z, y_lengths, pitchf, g)
                 return o, ids_slice, x_mask, y_mask, (z, z_p, m_p, logs_p, m_q, logs_q)
+            if self.use_f0:
+                o = self.dec(z, pitchf, g=g)
             else:
-                want_intermediates = bool(
-                    return_intermediates and self.combd_projections
-                )
-                intermediates = None
-                if self.use_f0:
-                    if want_intermediates:
-                        o, y_f2, y_f4 = self.dec(
-                            z, pitchf, g=g, return_intermediates=True
-                        )
-                        intermediates = (y_f2, y_f4)
-                    else:
-                        o = self.dec(z, pitchf, g=g)
-                else:
-                    o = self.dec(z, g=g)
-                if return_intermediates:
-                    return (
-                        o,
-                        None,
-                        x_mask,
-                        y_mask,
-                        (z, z_p, m_p, logs_p, m_q, logs_q),
-                        intermediates,
-                    )
-                return o, None, x_mask, y_mask, (z, z_p, m_p, logs_p, m_q, logs_q)
-        else:
-            if return_intermediates:
-                return None, None, x_mask, None, (None, None, m_p, logs_p, None, None), None
-            return None, None, x_mask, None, (None, None, m_p, logs_p, None, None)
+                o = self.dec(z, g=g)
+            return o, None, x_mask, y_mask, (z, z_p, m_p, logs_p, m_q, logs_q)
+        return None, None, x_mask, None, (None, None, m_p, logs_p, None, None)
 
     @torch.jit.export
     def infer(

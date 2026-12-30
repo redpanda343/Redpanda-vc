@@ -46,41 +46,6 @@ sup_audioext = {
     "ac3",
 }
 
-# Custom Pretraineds
-pretraineds_custom_path = os.path.join(
-    now_dir, "models", "pretraineds", "custom"
-)
-
-pretraineds_custom_path_relative = os.path.relpath(pretraineds_custom_path, now_dir)
-
-os.makedirs(pretraineds_custom_path_relative, exist_ok=True)
-
-
-def get_pretrained_list(suffix):
-    results = []
-    for dirpath, dirnames, filenames in os.walk(pretraineds_custom_path_relative):
-        dirnames[:] = [d for d in dirnames if not is_ignored_dataset_dir(d)]
-        for filename in filenames:
-            if (
-                not is_ignored_dataset_file(filename)
-                and filename.endswith(".pth")
-                and suffix in filename
-            ):
-                results.append(os.path.join(dirpath, filename))
-    return results
-
-
-pretraineds_list_d = get_pretrained_list("D")
-pretraineds_list_g = get_pretrained_list("G")
-
-
-def refresh_custom_pretraineds():
-    return (
-        {"choices": sorted(get_pretrained_list("G")), "__type__": "update"},
-        {"choices": sorted(get_pretrained_list("D")), "__type__": "update"},
-    )
-
-
 # Dataset Creator
 datasets_path = os.path.join(now_dir, "assets", "datasets")
 
@@ -157,36 +122,6 @@ def _copy_uploaded_file(src, dst, retries=10, delay=0.2):
             if attempt + 1 < retries:
                 time.sleep(min(delay * (1.5**attempt), 1.0))
     raise last_err
-
-
-# Drop Model
-def save_drop_model(dropbox):
-    if not dropbox:
-        return None
-    if ".pth" not in dropbox:
-        gr.Info(
-            i18n(
-                "The file you dropped is not a valid pretrained file. Please try again."
-            )
-        )
-    else:
-        file_name = os.path.basename(dropbox)
-        pretrained_path = os.path.join(pretraineds_custom_path_relative, file_name)
-        try:
-            _copy_uploaded_file(dropbox, pretrained_path)
-        except PermissionError:
-            gr.Warning(
-                i18n(
-                    "Windows blocked access to the uploaded temp file. Please retry or copy the .pth file directly into models/pretraineds/custom."
-                )
-            )
-            return None
-        gr.Info(
-            i18n(
-                "Click the refresh button to see the pretrained file in the dropdown menu."
-            )
-        )
-    return None
 
 
 # Drop Dataset
@@ -756,42 +691,6 @@ def rvc_train_tab():
                         value=True,
                         interactive=True,
                     )
-                    pretrained = gr.Checkbox(
-                        label=i18n("Pretrained"),
-                        info=i18n(
-                            "Utilize pretrained models when training your own. This approach reduces training duration and enhances overall quality."
-                        ),
-                        value=True,
-                        interactive=False,
-                        visible=False,
-                    )
-                    reset_optimizer = gr.Checkbox(
-                        label=i18n("Reset Optimizer State"),
-                        info=i18n(
-                            "When resuming from the G and D checkpoints in the logs folder, starts the optimizer without its saved state. The weights, step count and learning rate schedule carry over. Pretrained models, including custom ones, always start with a fresh optimizer."
-                        ),
-                        value=False,
-                        interactive=False,
-                        visible=False,
-                    )
-                    v3_discriminator = gr.Checkbox(
-                        label=i18n("V3 Discriminator"),
-                        info=i18n(
-                            "Use 5 period and 3 multi-resolution STFT discriminators alongside the scale branch. If the default pretrained discriminator is incompatible, it starts from scratch."
-                        ),
-                        value=True,
-                        interactive=False,
-                        visible=False,
-                    )
-                    full_msd = gr.Checkbox(
-                        label=i18n("Full HiFi-GAN MSD"),
-                        info=i18n(
-                            "Replace the compact waveform discriminator with three scales. Uses more VRAM. Incompatible default discriminator weights are skipped. Keep this setting the same when resuming."
-                        ),
-                        value=True,
-                        interactive=False,
-                        visible=False,
-                    )
                 with gr.Column():
                     cleanup = gr.Checkbox(
                         label=i18n("Fresh Training"),
@@ -825,293 +724,6 @@ def rvc_train_tab():
                         value=False,
                         interactive=True,
                     )
-                    multiscale_mel_loss = gr.Checkbox(
-                        label=i18n("Multi-Scale Mel Loss"),
-                        info=i18n(
-                            "Use multi-resolution mel spectrogram loss (windows 32 to 2048) instead of single-scale mel L1 loss."
-                        ),
-                        value=True,
-                        interactive=False,
-                        visible=False,
-                    )
-                    speaker_cond_lr_boost = gr.Checkbox(
-                        label=i18n("Speaker Conditioning LR Boost"),
-                        info=i18n(
-                            "Multi-speaker only. Applies a cosine-decaying LR boost over 10,000 steps to speaker conditioning layers (10x to 1x; kept at 1x under Convert Pretrain) and emb_g (10x to 3x, or 5x to 3x under Convert Pretrain, zero weight decay). Keep enabled when resuming checkpoints trained with this option."
-                        ),
-                        value=False,
-                        interactive=False,
-                        visible=False,
-                    )
-            with gr.Row(visible=False):
-                lr_schedule = gr.Radio(
-                    label=i18n("Learning Rate Schedule"),
-                    info=i18n(
-                        "Exponential applies the learning rate decay every epoch or every X steps. Cosine lowers the learning rate smoothly to the final learning rate at the last step. Raising the total steps later continues from the current learning rate."
-                    ),
-                    choices=["Exponential", "Cosine"],
-                    value="Exponential",
-                    interactive=False,
-                    visible=False,
-                )
-            with gr.Row(visible=False):
-                warmup_steps = gr.Slider(
-                    0,
-                    10000,
-                    0,
-                    step=1,
-                    label=i18n("Warmup Steps"),
-                    info=i18n(
-                        "Ramps the learning rate up linearly over the first X steps. 0 disables warmup."
-                    ),
-                    interactive=False,
-                    visible=False,
-                )
-                lr_decay_steps = gr.Slider(
-                    0,
-                    10000,
-                    0,
-                    step=1,
-                    label=i18n("Learning Rate Decay Every X Steps"),
-                    info=i18n(
-                        "Applies the learning rate decay every X steps, so it no longer depends on the dataset size. 0 uses the default RVC decay, applied once per epoch."
-                    ),
-                    visible=False,
-                    interactive=False,
-                )
-                lr_final_ratio = gr.Slider(
-                    0.01,
-                    1,
-                    0.1,
-                    step=0.01,
-                    label=i18n("Final Learning Rate"),
-                    info=i18n(
-                        "Fraction of the starting learning rate that the cosine schedule reaches at the last step."
-                    ),
-                    visible=False,
-                    interactive=False,
-                )
-                max_batch_seconds = gr.Slider(
-                    0,
-                    600,
-                    0,
-                    step=1,
-                    label=i18n("Max Audio per Batch (sec)"),
-                    info=i18n(
-                        "Uses fewer clips per batch for long clips, so the batch size times the longest clip stays under this length. 0 keeps the batch size fixed."
-                    ),
-                    interactive=False,
-                    visible=False,
-                )
-                ema_decay = gr.Slider(
-                    0,
-                    0.9999,
-                    0.0,
-                    step=0.0001,
-                    label=i18n("Generator EMA Decay"),
-                    info=i18n(
-                        "Saves inference models from a running average of the generator weights, so quality changes less between epochs. Higher values average over more steps. 0 saves the raw weights."
-                    ),
-                    interactive=False,
-                    visible=False,
-                )
-            with gr.Row(visible=False):
-                learning_rate = gr.Number(
-                    value=0.0,
-                    minimum=0.0,
-                    label=i18n("Learning Rate Override"),
-                    info=i18n(
-                        "Starting learning rate for the generator (e.g. 0.0002). 0 uses the config default."
-                    ),
-                    interactive=False,
-                    visible=False,
-                )
-                d_lr_ratio = gr.Slider(
-                    0.0,
-                    2.0,
-                    0.0,
-                    step=0.05,
-                    label=i18n("Discriminator LR Ratio"),
-                    info=i18n(
-                        "Discriminator learning rate relative to the generator. 0 uses the config default (1.0)."
-                    ),
-                    interactive=False,
-                    visible=False,
-                )
-                grad_clip_norm = gr.Number(
-                    value=0.0,
-                    minimum=0.0,
-                    label=i18n("Gradient Clip Norm"),
-                    info=i18n(
-                        "Clips generator and discriminator global gradient norms to prevent spikes and NaN updates. 0 disables clipping."
-                    ),
-                    interactive=False,
-                    visible=False,
-                )
-            with gr.Row(visible=False):
-                training_precision = gr.Dropdown(
-                    label=i18n("Training Precision"),
-                    info=i18n(
-                        "Auto uses the Precision setting (default: FP16 G + BF16 D). FP16 G + BF16 D is fastest with FP32-matching mel quality; FP32 G + BF16 D removes GradScaler completely."
-                    ),
-                    choices=[
-                        (i18n("Auto (Settings default)"), "auto"),
-                        (i18n("FP16 G + BF16 D (Fastest)"), "fp16_bf16"),
-                        (i18n("FP32 G + BF16 D (No Scaler)"), "fp32_bf16"),
-                        ("FP16", "fp16"),
-                        ("BF16", "bf16"),
-                        ("FP32", "fp32"),
-                    ],
-                    value="auto",
-                    interactive=False,
-                    visible=False,
-                )
-            with gr.Row(visible=False):
-                grad_accum_steps = gr.Slider(
-                    1,
-                    64,
-                    1,
-                    step=1,
-                    label=i18n("Gradient Accumulation Steps"),
-                    info=i18n(
-                        "Accumulates this many micro-batches per optimizer step, skipping intermediate DDP gradient syncs to improve multi-GPU scaling on PCIe."
-                    ),
-                    interactive=False,
-                    visible=False,
-                )
-                ddp_reduce_dtype = gr.Radio(
-                    label=i18n("DDP Gradient Precision"),
-                    info=i18n(
-                        "Gradient communication precision for multi-GPU training. Auto uses BF16 on Ampere+ GPUs and safe FP16 on older CUDA GPUs during mixed-precision runs."
-                    ),
-                    choices=["auto", "bf16", "fp16", "fp32"],
-                    value="auto",
-                    interactive=False,
-                    visible=False,
-                )
-            with gr.Accordion(
-                i18n("Linux CUDA performance"), open=False, visible=False
-            ):
-                torch_compile = gr.Radio(
-                    label=i18n("Selective torch.compile"),
-                    choices=[
-                        (i18n("Off"), "off"),
-                        (i18n("Vocoder decoder"), "decoder"),
-                        (i18n("Discriminator"), "discriminator"),
-                        (i18n("Both"), "both"),
-                    ],
-                    value="off",
-                    interactive=False,
-                    visible=False,
-                    info=i18n("Compiles fixed-length audio operations (decoder + all discriminators including MRD). The first steps take ~1 minute."),
-                )
-                cuda_graphs = gr.Checkbox(
-                    label=i18n("CUDA Graphs"),
-                    value=False,
-                    interactive=False,
-                    visible=False,
-                    info=i18n("Uses reduce-overhead CUDA Graphs for compiled modules for lowest step latency."),
-                )
-                torch_compile.change(
-                    fn=lambda target, use_graphs: gr.Checkbox(
-                        interactive=False,
-                        value=False,
-                        visible=False,
-                    ),
-                    inputs=[torch_compile, cuda_graphs],
-                    outputs=cuda_graphs,
-                    queue=False,
-                )
-                with gr.Row(visible=False):
-                    pad_to_frames = gr.Dropdown(
-                        label=i18n("Pad to a multiple of frames"),
-                        choices=[0, 8, 16, 32, 64],
-                        value=0,
-                        interactive=False,
-                        visible=False,
-                        info=i18n("Use fewer input shapes at the cost of extra padding. 0 disables padding alignment."),
-                    )
-                    cudnn_benchmark = gr.Checkbox(
-                        label=i18n("cuDNN autotuning"),
-                        value=True,
-                        interactive=False,
-                        visible=False,
-                        info=i18n("Tests convolution algorithms for each new shape. Works best with repeated shapes."),
-                    )
-                    allow_tf32 = gr.Checkbox(
-                        label=i18n("Allow TF32"),
-                        value=True,
-                        interactive=False,
-                        visible=False,
-                        info=i18n("Uses TF32 Tensor Cores for eligible FP32 operations on Ampere and newer GPUs."),
-                    )
-                with gr.Row(visible=False):
-                    ddp_autotune = gr.Checkbox(
-                        label=i18n("Tune DDP bucket size"),
-                        value=False,
-                        interactive=False,
-                        visible=False,
-                        info=i18n("Runs short multi-GPU trials before training and uses the fastest bucket size."),
-                    )
-                    nccl_diagnostics = gr.Checkbox(
-                        label=i18n("NCCL diagnostics"),
-                        value=False,
-                        interactive=False,
-                        visible=False,
-                        info=i18n("Prints GPU topology and communication details to the training console."),
-                    )
-            with gr.Row(visible=False):
-                custom_pretrained = gr.Checkbox(
-                    label=i18n("Custom Pretrained"),
-                    info=i18n(
-                        "Utilizing custom pretrained models can lead to superior results, as selecting the most suitable pretrained models tailored to the specific use case can significantly enhance performance."
-                    ),
-                    value=False,
-                    interactive=False,
-                    visible=False,
-                )
-                convert_pretrain = gr.Checkbox(
-                    label=i18n("Convert Pretrain"),
-                    info=i18n(
-                        "Convert a pretrained generator (e.g. 22 kHz to 32 kHz): keeps enc_p, flow, enc_q.enc, and enc_q.proj finetuneable while training enc_q.pre, all of dec, emb_g, discriminator (D), and optimizers/scalers from scratch."
-                    ),
-                    value=False,
-                    interactive=False,
-                    visible=False,
-                )
-            with gr.Row(visible=False):
-                with gr.Column(visible=False) as pretrained_custom_settings:
-                    with gr.Accordion(i18n("Pretrained Custom Settings")):
-                        upload_pretrained = gr.File(
-                            label=i18n("Upload Pretrained Model"),
-                            type="filepath",
-                            interactive=True,
-                        )
-                        refresh_custom_pretaineds_button = gr.Button(
-                            i18n("Refresh Custom Pretraineds")
-                        )
-                        g_pretrained_path = gr.Dropdown(
-                            label=i18n("Custom Pretrained G"),
-                            info=i18n(
-                                "Select the custom pretrained model for the generator, or leave empty to initialize a fresh generator."
-                            ),
-                            choices=sorted(pretraineds_list_g),
-                            value=None,
-                            interactive=False,
-                            visible=False,
-                            allow_custom_value=True,
-                        )
-                        d_pretrained_path = gr.Dropdown(
-                            label=i18n("Custom Pretrained D"),
-                            info=i18n(
-                                "Select the custom pretrained model for the discriminator, or leave empty to initialize a fresh discriminator."
-                            ),
-                            choices=sorted(pretraineds_list_d),
-                            value=None,
-                            interactive=False,
-                            visible=False,
-                            allow_custom_value=True,
-                        )
 
             index_algorithm = gr.Radio(
                 label=i18n("Index Algorithm"),
@@ -1123,70 +735,42 @@ def rvc_train_tab():
                 interactive=True,
             )
 
-        def start_training(*args):
-            (
-                *arguments,
-                warmup,
-                decay_steps,
-                batch_seconds,
-                ema,
-                schedule,
-                final_ratio,
-                reset,
-                lr_override,
-                d_ratio,
-                clip_norm,
-                grad_accum,
-                reduce_dtype,
-                compile_target,
-                use_graphs,
-                tf32,
-                tune_cudnn,
-                padding,
-                tune_ddp,
-                diagnostics,
-                use_v3_disc,
-                use_multiscale_mel,
-                use_full_msd,
-                use_speaker_cond_lr_boost,
-                use_convert_pretrain,
-                train_precision,
-            ) = args
-            base_args = list(arguments)
-            base_args[7] = True
-            base_args[11] = False
-            base_args[12] = None
-            base_args[13] = None
+        def start_training(
+            selected_model,
+            only_latest,
+            every_weights,
+            steps,
+            sr,
+            bs,
+            gpu_ids,
+            fresh_training,
+            index_algo,
+            cache_gpu,
+            selected_vocoder,
+            use_checkpointing,
+            shutdown_after,
+            save_steps,
+            version,
+        ):
             message = start_train_script(
-                *base_args,
-                warmup_steps=0,
-                lr_decay_steps=0,
-                max_batch_seconds=0.0,
-                ema_decay=0.0,
-                lr_schedule="exponential",
-                lr_final_ratio=0.1,
-                reset_optimizer=False,
-                ddp_reduce_dtype="auto",
-                grad_accum_steps=1,
-                torch_compile="off",
-                cuda_graphs=False,
-                allow_tf32=True,
-                cudnn_benchmark=True,
-                pad_to_frames=0,
-                ddp_autotune=False,
-                nccl_diagnostics=False,
-                learning_rate=None,
-                d_lr_ratio=None,
-                grad_clip_norm=0.0,
-                v3_discriminator=True,
-                multiscale_mel_loss=True,
-                full_msd=True,
-                speaker_cond_lr_boost=False,
-                convert_pretrain=False,
-                precision="auto",
+                model_name=selected_model,
+                save_only_latest=only_latest,
+                save_every_weights=every_weights,
+                total_steps=steps,
+                sample_rate=sr,
+                batch_size=bs,
+                gpu=gpu_ids,
+                cleanup=fresh_training,
+                index_algorithm=index_algo,
+                cache_data_in_gpu=cache_gpu,
+                vocoder=selected_vocoder,
+                checkpointing=use_checkpointing,
+                shutdown_check=shutdown_after,
+                save_every_steps=save_steps,
+                version=version,
             )
             gr.Info(message)
-            return training_ui_state(args[0])
+            return training_ui_state(selected_model)
 
         def training_ui_state(selected_model):
             state = get_train_state(selected_model)
@@ -1306,51 +890,8 @@ def rvc_train_tab():
             def toggle_visible(checkbox):
                 return gr.update(visible=checkbox)
 
-            def toggle_version(version):
-                return (
-                    gr.update(
-                        choices=["32000"],
-                        value="32000",
-                        interactive=False,
-                        visible=True,
-                    ),
-                    gr.update(
-                        choices=["HiFi-GAN"],
-                        value="HiFi-GAN",
-                        interactive=False,
-                        visible=True,
-                    ),
-                    gr.update(
-                        choices=["contentvec", "spin-v2"],
-                        value="contentvec",
-                        interactive=True,
-                    ),
-                )
-
-            def toggle_vocoder(vocoder):
-                return (
-                    {
-                        "choices": ["32000"],
-                        "__type__": "update",
-                        "value": "32000",
-                    },
-                    gr.update(value=True, interactive=False, visible=False),
-                    gr.update(value=True, interactive=False, visible=False),
-                    gr.update(value=True, interactive=False, visible=False),
-                )
-
-            def toggle_sample_rate(sr, current_vocoder):
-                return (
-                    gr.update(value=True, interactive=False, visible=False),
-                    gr.update(value=True, interactive=False, visible=False),
-                    gr.update(value=True, interactive=False, visible=False),
-                )
-
             def update_slider_visibility(noise_reduction):
                 return gr.update(visible=noise_reduction)
-
-            def toggle_lr_schedule(schedule):
-                return gr.update(visible=False), gr.update(visible=False)
 
             def update_truncate_silence_visibility(
                 cut_method, truncate_enabled
@@ -1379,11 +920,6 @@ def rvc_train_tab():
                 inputs=noise_reduction,
                 outputs=clean_strength,
             )
-            lr_schedule.change(
-                fn=toggle_lr_schedule,
-                inputs=[lr_schedule],
-                outputs=[lr_decay_steps, lr_final_ratio],
-            )
             cut_preprocess.change(
                 fn=update_truncate_silence_visibility,
                 inputs=[
@@ -1409,21 +945,6 @@ def rvc_train_tab():
                     truncate_silence_to_seconds,
                 ],
             )
-            model_version.change(
-                fn=toggle_version,
-                inputs=[model_version],
-                outputs=[sampling_rate, vocoder, embedder_model],
-            )
-            vocoder.change(
-                fn=toggle_vocoder,
-                inputs=[vocoder],
-                outputs=[sampling_rate, v3_discriminator, multiscale_mel_loss, full_msd],
-            )
-            sampling_rate.change(
-                fn=toggle_sample_rate,
-                inputs=[sampling_rate, vocoder],
-                outputs=[v3_discriminator, multiscale_mel_loss, full_msd],
-            )
             refresh.click(
                 fn=refresh_models_and_datasets,
                 inputs=[],
@@ -1438,16 +959,6 @@ def rvc_train_tab():
                 fn=save_drop_dataset_audio,
                 inputs=[upload_audio_dataset, dataset_name],
                 outputs=[upload_audio_dataset, dataset_path],
-            )
-            refresh_custom_pretaineds_button.click(
-                fn=refresh_custom_pretraineds,
-                inputs=[],
-                outputs=[g_pretrained_path, d_pretrained_path],
-            )
-            upload_pretrained.upload(
-                fn=save_drop_model,
-                inputs=[upload_pretrained],
-                outputs=[upload_pretrained],
             )
             training_outputs = [
                 train_button,
@@ -1473,43 +984,14 @@ def rvc_train_tab():
                     sampling_rate,
                     batch_size,
                     gpu,
-                    pretrained,
                     cleanup,
                     index_algorithm,
                     cache_dataset_in_gpu,
-                    custom_pretrained,
-                    g_pretrained_path,
-                    d_pretrained_path,
                     vocoder,
                     checkpointing,
                     shutdown_check,
                     save_every_steps,
                     model_version,
-                    warmup_steps,
-                    lr_decay_steps,
-                    max_batch_seconds,
-                    ema_decay,
-                    lr_schedule,
-                    lr_final_ratio,
-                    reset_optimizer,
-                    learning_rate,
-                    d_lr_ratio,
-                    grad_clip_norm,
-                    grad_accum_steps,
-                    ddp_reduce_dtype,
-                    torch_compile,
-                    cuda_graphs,
-                    allow_tf32,
-                    cudnn_benchmark,
-                    pad_to_frames,
-                    ddp_autotune,
-                    nccl_diagnostics,
-                    v3_discriminator,
-                    multiscale_mel_loss,
-                    full_msd,
-                    speaker_cond_lr_boost,
-                    convert_pretrain,
-                    training_precision,
                 ],
                 outputs=training_outputs,
             ).then(**wake_training_timer)

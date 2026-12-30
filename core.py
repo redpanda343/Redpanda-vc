@@ -637,90 +637,31 @@ def _build_train_command(
     sample_rate: int,
     batch_size: int,
     gpu: int,
-    pretrained: bool,
     cleanup: bool,
-    index_algorithm: str = "Auto",
     cache_data_in_gpu: bool = False,
-    custom_pretrained: bool = False,
-    g_pretrained_path: str = None,
-    d_pretrained_path: str = None,
     vocoder: str = "HiFi-GAN",
     checkpointing: bool = False,
     save_every_steps: int = 1000,
     version: str = "v2",
-    warmup_steps: int = 0,
-    lr_decay_steps: int = 0,
-    max_batch_seconds: float = 0.0,
-    ema_decay: float = 0.0,
-    lr_schedule: str = "exponential",
-    lr_final_ratio: float = 0.1,
-    reset_optimizer: bool = False,
-    ddp_reduce_dtype: str = "auto",
-    ddp_bucket_cap_mb: int = 50,
-    grad_accum_steps: int = 1,
-    torch_compile: str = "off",
-    cuda_graphs: bool = False,
-    allow_tf32: bool = True,
-    cudnn_benchmark: bool = True,
-    pad_to_frames: int = 0,
-    ddp_autotune: bool = False,
-    nccl_diagnostics: bool = False,
-    learning_rate: float = None,
-    d_lr_ratio: float = None,
-    grad_clip_norm: float = 0.0,
-    v3_discriminator: bool = False,
-    multiscale_mel_loss: bool = False,
-    full_msd: bool = False,
-    speaker_cond_lr_boost: bool = False,
-    convert_pretrain: bool = False,
     precision: str = "auto",
 ):
-    if version not in {"v1", "v2"}:
-        raise ValueError(f"Unsupported RVC version: {version}")
     if version != "v2":
         raise ValueError("Only RVC v2 training is supported.")
-    if int(sample_rate) not in (22000, 32000):
-        raise ValueError("Only 22000 and 32000 Hz training are supported.")
-    if not pretrained:
-        raise ValueError(
-            "Training from scratch is disabled; Pretrained weights are required."
-        )
-    if convert_pretrain:
-        if vocoder != "HiFi-GAN":
-            raise ValueError("Convert Pretrain is only supported for HiFi-GAN.")
-    expected_feature_dim = 256 if version == "v1" else 768
+    if int(sample_rate) != 32000:
+        raise ValueError("Only 32000 Hz training is supported.")
+    if vocoder != "HiFi-GAN":
+        raise ValueError("Only HiFi-GAN training is supported.")
+
     model_config_path = os.path.join("logs", model_name, "config.json")
-    feature_dim = expected_feature_dim
     if os.path.isfile(model_config_path):
         with open(model_config_path, "r", encoding="utf-8") as config_file:
             feature_dim = int(
-                json.load(config_file).get("model", {}).get(
-                    "text_enc_hidden_dim", 768
-                )
+                json.load(config_file).get("model", {}).get("text_enc_hidden_dim", 768)
             )
-    if feature_dim != expected_feature_dim:
-        raise ValueError(
-            f"RVC {version} training requires {expected_feature_dim}-channel features, "
-            f"but this experiment uses {feature_dim}. Re-extract the experiment with "
-            f"RVC {version}."
-        )
-    pg, pd = "", ""
-    if pretrained and custom_pretrained:
-        pg = "" if g_pretrained_path is None else str(g_pretrained_path).strip()
-        pd = "" if d_pretrained_path is None else str(d_pretrained_path).strip()
-        if pg == "None":
-            pg = ""
-        if pd == "None":
-            pd = ""
-        if convert_pretrain:
-            pd = ""
-            if not pg:
-                raise ValueError(
-                    "Convert Pretrain with Custom Pretrained requires a pretrained generator (G) path."
-                )
-        elif not pg and not pd:
+        if feature_dim != 768:
             raise ValueError(
-                "Please provide the path to at least a custom pretrained G or D model."
+                f"RVC v2 training requires 768-channel features, "
+                f"but this experiment uses {feature_dim}. Re-extract the experiment with RVC v2."
             )
 
     train_script_path = os.path.join("rvc", "train", "train.py")
@@ -743,59 +684,15 @@ def _build_train_command(
         vocoder,
         "--version",
         version,
-        "--warmup-steps",
-        str(int(warmup_steps)),
-        "--lr-decay-steps",
-        str(int(lr_decay_steps)),
-        "--max-batch-seconds",
-        str(float(max_batch_seconds)),
-        "--ema-decay",
-        str(float(ema_decay)),
-        "--lr-schedule",
-        str(lr_schedule).lower(),
-        "--lr-final-ratio",
-        str(float(lr_final_ratio)),
-        "--ddp-reduce-dtype",
-        str(ddp_reduce_dtype).lower(),
-        "--ddp-bucket-cap-mb",
-        str(int(ddp_bucket_cap_mb)),
-        "--grad-accum-steps",
-        str(int(grad_accum_steps)),
-        "--torch-compile",
-        torch_compile,
-        "--pad-to-frames",
-        str(int(pad_to_frames)),
-        "--grad-clip-norm",
-        str(float(grad_clip_norm)),
         "--precision",
         str(precision).lower(),
-        "--allow-tf32" if allow_tf32 else "--no-allow-tf32",
-        "--cudnn-benchmark" if cudnn_benchmark else "--no-cudnn-benchmark",
     ]
-    if learning_rate is not None and float(learning_rate) > 0:
-        command += ["--learning-rate", str(float(learning_rate))]
-    if d_lr_ratio is not None:
-        command += ["--d-lr-ratio", str(float(d_lr_ratio))]
-    if pg:
-        command += ["--pretrained-g", pg]
-    if pd:
-        command += ["--pretrained-d", pd]
     for flag, enabled in (
-        ("--default-pretrained", pretrained and not custom_pretrained),
         ("--save-only-latest", save_only_latest),
         ("--save-every-weights", save_every_weights),
         ("--cache-data-in-gpu", cache_data_in_gpu),
         ("--cleanup", cleanup),
-        ("--reset-optimizer", reset_optimizer),
         ("--checkpointing", checkpointing),
-        ("--cuda-graphs", cuda_graphs),
-        ("--ddp-autotune", ddp_autotune),
-        ("--nccl-diagnostics", nccl_diagnostics),
-        ("--v3-discriminator", v3_discriminator or int(sample_rate) == 22000),
-        ("--full-msd", full_msd or int(sample_rate) == 22000),
-        ("--multiscale-mel-loss", multiscale_mel_loss or int(sample_rate) == 22000),
-        ("--speaker-cond-lr-boost", speaker_cond_lr_boost),
-        ("--convert-pretrain", convert_pretrain),
     ):
         if enabled:
             command.append(flag)
@@ -811,89 +708,29 @@ def run_train_script(
     sample_rate: int,
     batch_size: int,
     gpu: int,
-    pretrained: bool,
     cleanup: bool,
-    index_algorithm: str = "Auto",
     cache_data_in_gpu: bool = False,
-    custom_pretrained: bool = False,
-    g_pretrained_path: str = None,
-    d_pretrained_path: str = None,
     vocoder: str = "HiFi-GAN",
     checkpointing: bool = False,
     shutdown_check: bool = False,
     save_every_steps: int = 1000,
     version: str = "v2",
-    warmup_steps: int = 0,
-    lr_decay_steps: int = 0,
-    max_batch_seconds: float = 0.0,
-    ema_decay: float = 0.0,
-    lr_schedule: str = "exponential",
-    lr_final_ratio: float = 0.1,
-    reset_optimizer: bool = False,
-    ddp_reduce_dtype: str = "auto",
-    ddp_bucket_cap_mb: int = 50,
-    grad_accum_steps: int = 1,
-    torch_compile: str = "off",
-    cuda_graphs: bool = False,
-    allow_tf32: bool = True,
-    cudnn_benchmark: bool = True,
-    pad_to_frames: int = 0,
-    ddp_autotune: bool = False,
-    nccl_diagnostics: bool = False,
-    learning_rate: float = None,
-    d_lr_ratio: float = None,
-    grad_clip_norm: float = 0.0,
-    v3_discriminator: bool = False,
-    multiscale_mel_loss: bool = False,
-    full_msd: bool = False,
-    speaker_cond_lr_boost: bool = False,
-    convert_pretrain: bool = False,
     precision: str = "auto",
 ):
     command = _build_train_command(
-        model_name,
-        save_only_latest,
-        save_every_weights,
-        total_steps,
-        sample_rate,
-        batch_size,
-        gpu,
-        pretrained,
-        cleanup,
-        index_algorithm,
-        cache_data_in_gpu,
-        custom_pretrained,
-        g_pretrained_path,
-        d_pretrained_path,
-        vocoder,
-        checkpointing,
-        save_every_steps,
-        version,
-        warmup_steps,
-        lr_decay_steps,
-        max_batch_seconds,
-        ema_decay,
-        lr_schedule,
-        lr_final_ratio,
-        reset_optimizer,
-        ddp_reduce_dtype,
-        ddp_bucket_cap_mb,
-        grad_accum_steps,
-        torch_compile=torch_compile,
-        cuda_graphs=cuda_graphs,
-        allow_tf32=allow_tf32,
-        cudnn_benchmark=cudnn_benchmark,
-        pad_to_frames=pad_to_frames,
-        ddp_autotune=ddp_autotune,
-        nccl_diagnostics=nccl_diagnostics,
-        learning_rate=learning_rate,
-        d_lr_ratio=d_lr_ratio,
-        grad_clip_norm=grad_clip_norm,
-        v3_discriminator=v3_discriminator,
-        multiscale_mel_loss=multiscale_mel_loss,
-        full_msd=full_msd,
-        speaker_cond_lr_boost=speaker_cond_lr_boost,
-        convert_pretrain=convert_pretrain,
+        model_name=model_name,
+        save_only_latest=save_only_latest,
+        save_every_weights=save_every_weights,
+        total_steps=total_steps,
+        sample_rate=sample_rate,
+        batch_size=batch_size,
+        gpu=gpu,
+        cleanup=cleanup,
+        cache_data_in_gpu=cache_data_in_gpu,
+        vocoder=vocoder,
+        checkpointing=checkpointing,
+        save_every_steps=save_every_steps,
+        version=version,
         precision=precision,
     )
     result = subprocess.run(command)
@@ -929,90 +766,31 @@ def start_train_script(
     sample_rate: int,
     batch_size: int,
     gpu: int,
-    pretrained: bool,
     cleanup: bool,
     index_algorithm: str = "Auto",
     cache_data_in_gpu: bool = False,
-    custom_pretrained: bool = False,
-    g_pretrained_path: str = None,
-    d_pretrained_path: str = None,
     vocoder: str = "HiFi-GAN",
     checkpointing: bool = False,
     shutdown_check: bool = False,
     save_every_steps: int = 1000,
     version: str = "v2",
     generate_index: bool = False,
-    warmup_steps: int = 0,
-    lr_decay_steps: int = 0,
-    max_batch_seconds: float = 0.0,
-    ema_decay: float = 0.0,
-    lr_schedule: str = "exponential",
-    lr_final_ratio: float = 0.1,
-    reset_optimizer: bool = False,
-    ddp_reduce_dtype: str = "auto",
-    ddp_bucket_cap_mb: int = 50,
-    grad_accum_steps: int = 1,
-    torch_compile: str = "off",
-    cuda_graphs: bool = False,
-    allow_tf32: bool = True,
-    cudnn_benchmark: bool = True,
-    pad_to_frames: int = 0,
-    ddp_autotune: bool = False,
-    nccl_diagnostics: bool = False,
-    learning_rate: float = None,
-    d_lr_ratio: float = None,
-    grad_clip_norm: float = 0.0,
-    v3_discriminator: bool = False,
-    multiscale_mel_loss: bool = False,
-    full_msd: bool = False,
-    speaker_cond_lr_boost: bool = False,
-    convert_pretrain: bool = False,
     precision: str = "auto",
 ):
     command = _build_train_command(
-        model_name,
-        save_only_latest,
-        save_every_weights,
-        total_steps,
-        sample_rate,
-        batch_size,
-        gpu,
-        pretrained,
-        cleanup,
-        index_algorithm,
-        cache_data_in_gpu,
-        custom_pretrained,
-        g_pretrained_path,
-        d_pretrained_path,
-        vocoder,
-        checkpointing,
-        save_every_steps,
-        version,
-        warmup_steps,
-        lr_decay_steps,
-        max_batch_seconds,
-        ema_decay,
-        lr_schedule,
-        lr_final_ratio,
-        reset_optimizer,
-        ddp_reduce_dtype,
-        ddp_bucket_cap_mb,
-        grad_accum_steps,
-        torch_compile=torch_compile,
-        cuda_graphs=cuda_graphs,
-        allow_tf32=allow_tf32,
-        cudnn_benchmark=cudnn_benchmark,
-        pad_to_frames=pad_to_frames,
-        ddp_autotune=ddp_autotune,
-        nccl_diagnostics=nccl_diagnostics,
-        learning_rate=learning_rate,
-        d_lr_ratio=d_lr_ratio,
-        grad_clip_norm=grad_clip_norm,
-        v3_discriminator=v3_discriminator,
-        multiscale_mel_loss=multiscale_mel_loss,
-        full_msd=full_msd,
-        speaker_cond_lr_boost=speaker_cond_lr_boost,
-        convert_pretrain=convert_pretrain,
+        model_name=model_name,
+        save_only_latest=save_only_latest,
+        save_every_weights=save_every_weights,
+        total_steps=total_steps,
+        sample_rate=sample_rate,
+        batch_size=batch_size,
+        gpu=gpu,
+        cleanup=cleanup,
+        cache_data_in_gpu=cache_data_in_gpu,
+        vocoder=vocoder,
+        checkpointing=checkpointing,
+        save_every_steps=save_every_steps,
+        version=version,
         precision=precision,
     )
 
@@ -1556,12 +1334,6 @@ def extract(**kwargs):
 @cli.command()
 @click.option("--model-name", required=True, help="Name of the model to train.")
 @click.option(
-    "--vocoder",
-    type=click.Choice(["HiFi-GAN", "RefineGAN"]),
-    default="HiFi-GAN",
-    help="Vocoder to use.",
-)
-@click.option(
     "--checkpointing",
     is_flag=True,
     default=False,
@@ -1593,40 +1365,15 @@ def extract(**kwargs):
 )
 @click.option(
     "--sample-rate",
-    required=True,
-    type=click.Choice(["22000", "32000"]),
+    type=click.Choice(["32000"]),
+    default="32000",
+    show_default=True,
     help="Training sampling rate.",
 )
 @click.option(
-    "--version",
-    type=click.Choice(["v1", "v2"]),
-    default="v2",
-    help="RVC feature and model version.",
-)
-@click.option(
-    "--batch-size", type=click.IntRange(min=1), default=4, help="Training clips per GPU."
+    "--batch-size", type=click.IntRange(min=1), default=8, help="Training clips per GPU."
 )
 @click.option("--gpu", type=str, default="0", help="Training GPU indices, e.g. 0 or 0-1.")
-@click.option(
-    "--pretrained/--no-pretrained",
-    default=True,
-    help="Use pretrained model for initialisation.",
-)
-@click.option(
-    "--custom-pretrained",
-    is_flag=True,
-    default=False,
-    help="Use custom pretrained model paths.",
-)
-@click.option(
-    "--g-pretrained-path", type=str, default=None, help="Path to pretrained generator."
-)
-@click.option(
-    "--d-pretrained-path",
-    type=str,
-    default=None,
-    help="Path to pretrained discriminator.",
-)
 @click.option(
     "--cleanup", is_flag=True, default=False, help="Clean up previous training attempt."
 )
@@ -1637,151 +1384,14 @@ def extract(**kwargs):
     help="Cache training data in GPU memory.",
 )
 @click.option(
-    "--index-algorithm",
-    type=click.Choice(["Auto", "Faiss", "KMeans"]),
-    default="Auto",
-    help="Index file generation algorithm.",
-)
-@click.option(
-    "--warmup-steps",
-    type=click.IntRange(min=0),
-    default=0,
-    help="Ramp the learning rate up linearly over this many steps (0 disables warmup).",
-)
-@click.option(
-    "--learning-rate",
-    type=click.FloatRange(min=0, min_open=True),
-    default=None,
-    help="Override the config's starting learning rate (e.g. 2e-4).",
-)
-@click.option(
-    "--d-lr-ratio",
-    type=click.FloatRange(min=0, min_open=True),
-    default=None,
-    help="Discriminator learning rate multiplier relative to the generator (default: 1.0).",
-)
-@click.option(
-    "--grad-clip-norm",
-    type=click.FloatRange(min=0),
-    default=0.0,
-    help="Clip generator and discriminator global gradient norms to this threshold (0 disables clipping).",
-)
-@click.option(
-    "--lr-decay-steps",
-    type=click.IntRange(min=0),
-    default=0,
-    help="Apply lr_decay every N steps instead of once per epoch (0).",
-)
-@click.option(
-    "--max-batch-seconds",
-    type=click.FloatRange(min=0),
-    default=0.0,
-    help="Limit clips per batch times the longest clip to this much audio (0 disables it).",
-)
-@click.option(
-    "--ema-decay",
-    type=click.FloatRange(min=0, max=1, max_open=True),
-    default=0.0,
-    help="Export inference models from an EMA of the generator weights with this decay (0 disables it).",
-)
-@click.option(
-    "--lr-schedule",
-    type=click.Choice(["exponential", "cosine"]),
-    default="exponential",
-    help="exponential applies lr_decay every epoch or every --lr-decay-steps; cosine decays to --lr-final-ratio at --total-steps.",
-)
-@click.option(
-    "--lr-final-ratio",
-    type=click.FloatRange(min=0, max=1, min_open=True),
-    default=0.1,
-    help="Fraction of the starting learning rate that the cosine schedule reaches at the last step.",
-)
-@click.option(
-    "--reset-optimizer",
-    is_flag=True,
-    default=False,
-    help="When resuming from G_*.pth and D_*.pth, start the optimizers without their saved moments.",
-)
-@click.option(
     "--precision",
     type=click.Choice(["auto", "fp16_bf16", "fp32_bf16", "fp16", "bf16", "fp32"]),
     default="auto",
     show_default=True,
     help="Training precision mode (auto uses assets/config.json, defaulting to fp16_bf16).",
 )
-@click.option(
-    "--ddp-reduce-dtype",
-    type=click.Choice(["auto", "fp32", "bf16", "fp16"]),
-    default="auto",
-    help="DDP gradient communication precision.",
-)
-@click.option(
-    "--ddp-bucket-cap-mb",
-    type=click.IntRange(min=1),
-    default=50,
-    help="DDP gradient bucket size in MB.",
-)
-@click.option(
-    "--grad-accum-steps",
-    type=click.IntRange(min=1),
-    default=1,
-    help="Micro-batches to accumulate per optimizer step.",
-)
-@click.option(
-    "--torch-compile", type=click.Choice(["off", "decoder", "discriminator", "both"]),
-    default="off", help="Select training modules to compile on Linux CUDA.",
-)
-@click.option("--cuda-graphs", is_flag=True, help="Request CUDA graphs for compiled modules.")
-@click.option(
-    "--allow-tf32/--no-allow-tf32",
-    default=True,
-    show_default=True,
-    help="Allow TF32 matrix operations and convolutions on Ampere+ GPUs.",
-)
-@click.option(
-    "--cudnn-benchmark/--no-cudnn-benchmark",
-    default=True,
-    show_default=True,
-    help="Tune convolution algorithms per shape.",
-)
-@click.option("--pad-to-frames", type=click.IntRange(0, 900), default=0, help="Frame padding multiple.")
-@click.option("--ddp-autotune", is_flag=True, help="Benchmark DDP bucket sizes before training.")
-@click.option("--nccl-diagnostics", is_flag=True, help="Show GPU topology and NCCL transport logs.")
-@click.option(
-    "--v3-discriminator",
-    is_flag=True,
-    default=False,
-    help="Use 5 period and 3 multi-resolution STFT discriminators alongside the scale branch.",
-)
-@click.option(
-    "--full-msd",
-    is_flag=True,
-    help="Replace the compact waveform discriminator with HiFi-GAN's full three-scale MSD.",
-)
-@click.option(
-    "--multiscale-mel-loss",
-    is_flag=True,
-    default=False,
-    help="Use multi-scale mel spectrogram loss instead of single-scale mel L1 loss.",
-)
-@click.option(
-    "--speaker-cond-lr-boost",
-    is_flag=True,
-    default=False,
-    help="Apply a decaying LR boost to emb_g and speaker conditioning layers during multi-speaker training.",
-)
-@click.option(
-    "--convert-pretrain",
-    is_flag=True,
-    default=False,
-    help=(
-        "Convert a pretrained generator (e.g. 22 kHz to 32 kHz): keep enc_p, flow, "
-        "enc_q.enc, and enc_q.proj finetuneable while training enc_q.pre, all of dec, "
-        "emb_g, discriminator (D), and optimizers/scalers from scratch."
-    ),
-)
 def train(**kwargs):
-    """Train an RVC model."""
+    """Finetune a 32 kHz RVC v2 HiFi-GAN model."""
     result = run_train_script(
         model_name=kwargs["model_name"],
         save_only_latest=kwargs["save_only_latest"],
@@ -1790,42 +1400,10 @@ def train(**kwargs):
         sample_rate=int(kwargs["sample_rate"]),
         batch_size=kwargs["batch_size"],
         gpu=kwargs["gpu"],
-        pretrained=kwargs["pretrained"],
         cleanup=kwargs["cleanup"],
-        index_algorithm=kwargs["index_algorithm"],
         cache_data_in_gpu=kwargs["cache_data_in_gpu"],
-        custom_pretrained=kwargs["custom_pretrained"],
-        g_pretrained_path=kwargs.get("g_pretrained_path"),
-        d_pretrained_path=kwargs.get("d_pretrained_path"),
-        vocoder=kwargs["vocoder"],
         checkpointing=kwargs["checkpointing"],
         save_every_steps=kwargs["save_every_steps"],
-        version=kwargs["version"],
-        warmup_steps=kwargs["warmup_steps"],
-        lr_decay_steps=kwargs["lr_decay_steps"],
-        max_batch_seconds=kwargs["max_batch_seconds"],
-        ema_decay=kwargs["ema_decay"],
-        lr_schedule=kwargs["lr_schedule"],
-        lr_final_ratio=kwargs["lr_final_ratio"],
-        reset_optimizer=kwargs["reset_optimizer"],
-        ddp_reduce_dtype=kwargs["ddp_reduce_dtype"],
-        ddp_bucket_cap_mb=kwargs["ddp_bucket_cap_mb"],
-        grad_accum_steps=kwargs["grad_accum_steps"],
-        torch_compile=kwargs["torch_compile"],
-        cuda_graphs=kwargs["cuda_graphs"],
-        allow_tf32=kwargs["allow_tf32"],
-        cudnn_benchmark=kwargs["cudnn_benchmark"],
-        pad_to_frames=kwargs["pad_to_frames"],
-        ddp_autotune=kwargs["ddp_autotune"],
-        nccl_diagnostics=kwargs["nccl_diagnostics"],
-        learning_rate=kwargs["learning_rate"],
-        d_lr_ratio=kwargs["d_lr_ratio"],
-        grad_clip_norm=kwargs["grad_clip_norm"],
-        v3_discriminator=kwargs["v3_discriminator"],
-        full_msd=kwargs["full_msd"],
-        multiscale_mel_loss=kwargs["multiscale_mel_loss"],
-        speaker_cond_lr_boost=kwargs["speaker_cond_lr_boost"],
-        convert_pretrain=kwargs["convert_pretrain"],
         precision=kwargs["precision"],
     )
     click.echo(result)
