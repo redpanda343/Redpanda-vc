@@ -644,7 +644,6 @@ def _build_train_command(
     save_every_steps: int = 1000,
     version: str = "v2",
     precision: str = "auto",
-    l1_mel_loss: bool = False,
 ):
     if version != "v2":
         raise ValueError("Only RVC v2 training is supported.")
@@ -694,7 +693,6 @@ def _build_train_command(
         ("--cache-data-in-gpu", cache_data_in_gpu),
         ("--cleanup", cleanup),
         ("--checkpointing", checkpointing),
-        ("--l1-mel-loss", l1_mel_loss),
     ):
         if enabled:
             command.append(flag)
@@ -718,7 +716,6 @@ def run_train_script(
     save_every_steps: int = 1000,
     version: str = "v2",
     precision: str = "auto",
-    l1_mel_loss: bool = False,
 ):
     command = _build_train_command(
         model_name=model_name,
@@ -735,7 +732,6 @@ def run_train_script(
         save_every_steps=save_every_steps,
         version=version,
         precision=precision,
-        l1_mel_loss=l1_mel_loss,
     )
     result = subprocess.run(command)
     if result.returncode != 0:
@@ -780,7 +776,6 @@ def start_train_script(
     version: str = "v2",
     generate_index: bool = False,
     precision: str = "auto",
-    l1_mel_loss: bool = False,
 ):
     command = _build_train_command(
         model_name=model_name,
@@ -797,7 +792,6 @@ def start_train_script(
         save_every_steps=save_every_steps,
         version=version,
         precision=precision,
-        l1_mel_loss=l1_mel_loss,
     )
 
     on_success = None
@@ -1396,12 +1390,6 @@ def extract(**kwargs):
     show_default=True,
     help="Training precision mode (auto uses assets/config.json, defaulting to fp16_bf16).",
 )
-@click.option(
-    "--l1-mel-loss",
-    is_flag=True,
-    default=False,
-    help="Use classic RVC single-scale log-mel L1 loss instead of multi-scale mel spectrogram loss.",
-)
 def train(**kwargs):
     """Finetune a 32 kHz RVC v2 HiFi-GAN model."""
     result = run_train_script(
@@ -1417,7 +1405,6 @@ def train(**kwargs):
         checkpointing=kwargs["checkpointing"],
         save_every_steps=kwargs["save_every_steps"],
         precision=kwargs["precision"],
-        l1_mel_loss=kwargs["l1_mel_loss"],
     )
     click.echo(result)
 

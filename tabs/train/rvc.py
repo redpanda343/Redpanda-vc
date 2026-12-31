@@ -691,14 +691,6 @@ def rvc_train_tab():
                         value=True,
                         interactive=True,
                     )
-                    l1_mel_loss = gr.Checkbox(
-                        label=i18n("L1 Mel Loss"),
-                        info=i18n(
-                            "Use classic RVC single-scale log-mel L1 loss instead of the default multi-scale mel spectrogram loss."
-                        ),
-                        value=False,
-                        interactive=True,
-                    )
                 with gr.Column():
                     cleanup = gr.Checkbox(
                         label=i18n("Fresh Training"),
@@ -759,7 +751,6 @@ def rvc_train_tab():
             shutdown_after,
             save_steps,
             version,
-            use_l1_mel_loss,
         ):
             message = start_train_script(
                 model_name=selected_model,
@@ -777,7 +768,6 @@ def rvc_train_tab():
                 shutdown_check=shutdown_after,
                 save_every_steps=save_steps,
                 version=version,
-                l1_mel_loss=use_l1_mel_loss,
             )
             gr.Info(message)
             return training_ui_state(selected_model)
@@ -1002,7 +992,6 @@ def rvc_train_tab():
                     shutdown_check,
                     save_every_steps,
                     model_version,
-                    l1_mel_loss,
                 ],
                 outputs=training_outputs,
             ).then(**wake_training_timer)

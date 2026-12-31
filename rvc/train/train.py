@@ -27,7 +27,6 @@ sys.path.append(os.path.join(now_dir))
 from rvc.algorithm import commons
 from rvc.train.losses import discriminator_loss, feature_loss, generator_loss, kl_loss
 from rvc.train.mel_processing import (
-    MultiScaleMelSpectrogramLoss,
     mel_spectrogram_torch,
     spec_to_mel_torch,
     spectrogram_torch,
@@ -221,11 +220,6 @@ def parse_arguments(argv=None):
     parser.add_argument("--cache-data-in-gpu", action="store_true")
     parser.add_argument("--cleanup", action="store_true")
     parser.add_argument("--checkpointing", action="store_true")
-    parser.add_argument(
-        "--l1-mel-loss",
-        action="store_true",
-        help="Use classic RVC single-scale log-mel L1 loss instead of multi-scale mel spectrogram loss.",
-    )
     args = parser.parse_args(argv)
 
     try:
@@ -958,8 +952,6 @@ class Trainer:
             batch_summary,
             f"{args.total_steps} steps (saving every {args.save_every_steps})",
         ]
-        if getattr(args, "l1_mel_loss", False):
-            parts.append("L1 mel loss")
         if last_g:
             parts.append(f"resuming from step {self.global_step}")
         return " | ".join(parts)
@@ -1088,12 +1080,7 @@ class Trainer:
             eps=adam_eps,
             **adam_options,
         )
-        if getattr(args, "l1_mel_loss", False):
-            self.fn_mel_loss = torch.nn.L1Loss()
-        else:
-            self.fn_mel_loss = MultiScaleMelSpectrogramLoss(
-                sample_rate=config.data.sample_rate
-            )
+        self.fn_mel_loss = torch.nn.L1Loss()
 
         if self.world_size > 1:
             net_g = wrap_ddp(net_g, self.device, args.reduce_dtype, static_graph=True)
@@ -1388,8 +1375,7 @@ class Trainer:
                                 ids[b] = int(energies[: max_start + 1].argmax().item())
 
                     wave_seg = commons.slice_segments(wave, ids * hop, seg_size, dim=3)
-                    if getattr(self.args, "l1_mel_loss", False):
-                        spec = self.prepare_spec(spec, spec_lengths)
+                    spec = self.prepare_spec(spec, spec_lengths)
 
                     gen.eval()
                     with torch.no_grad(), self.autocast():
@@ -1663,10 +1649,8 @@ class Trainer:
         optimizer.step()
         return norm if log_grad_norm else None, True
 
-    def mel_loss(self, wave, y_hat, spec=None, ids_slice=None):
+    def mel_loss(self, wave, y_hat, spec, ids_slice):
         config = self.config
-        if not getattr(self.args, "l1_mel_loss", False):
-            return self.fn_mel_loss(wave, y_hat) * config.train.c_mel / 3.0
         with torch.amp.autocast(device_type=self.device.type, enabled=False):
             wave_mel = spec_to_mel_torch(
                 commons.slice_segments(
