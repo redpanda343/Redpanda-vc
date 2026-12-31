@@ -451,7 +451,7 @@ def rvc_train_tab():
             truncate_silence_threshold_db = gr.Slider(
                 minimum=-80,
                 maximum=-20,
-                value=-45,
+                value=-60,
                 step=1,
                 label=i18n("Silence threshold (dB)"),
                 info=i18n(
