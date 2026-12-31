@@ -221,6 +221,11 @@ def parse_arguments(argv=None):
     parser.add_argument("--cache-data-in-gpu", action="store_true")
     parser.add_argument("--cleanup", action="store_true")
     parser.add_argument("--checkpointing", action="store_true")
+    parser.add_argument(
+        "--l1-mel-loss",
+        action="store_true",
+        help="Use classic RVC single-scale log-mel L1 loss instead of multi-scale mel spectrogram loss.",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -953,6 +958,8 @@ class Trainer:
             batch_summary,
             f"{args.total_steps} steps (saving every {args.save_every_steps})",
         ]
+        if getattr(args, "l1_mel_loss", False):
+            parts.append("L1 mel loss")
         if last_g:
             parts.append(f"resuming from step {self.global_step}")
         return " | ".join(parts)
@@ -1081,9 +1088,12 @@ class Trainer:
             eps=adam_eps,
             **adam_options,
         )
-        self.fn_mel_loss = MultiScaleMelSpectrogramLoss(
-            sample_rate=config.data.sample_rate
-        )
+        if getattr(args, "l1_mel_loss", False):
+            self.fn_mel_loss = torch.nn.L1Loss()
+        else:
+            self.fn_mel_loss = MultiScaleMelSpectrogramLoss(
+                sample_rate=config.data.sample_rate
+            )
 
         if self.world_size > 1:
             net_g = wrap_ddp(net_g, self.device, args.reduce_dtype, static_graph=True)
@@ -1353,7 +1363,7 @@ class Trainer:
                         phone_lengths,
                         pitch,
                         pitchf,
-                        _,
+                        spec,
                         spec_lengths,
                         wave,
                         _,
@@ -1378,6 +1388,8 @@ class Trainer:
                                 ids[b] = int(energies[: max_start + 1].argmax().item())
 
                     wave_seg = commons.slice_segments(wave, ids * hop, seg_size, dim=3)
+                    if getattr(self.args, "l1_mel_loss", False):
+                        spec = self.prepare_spec(spec, spec_lengths)
 
                     gen.eval()
                     with torch.no_grad(), self.autocast():
@@ -1414,7 +1426,11 @@ class Trainer:
                             if ctx > 0:
                                 trim = ctx * hop
                                 y_hat = y_hat[..., trim:-trim].contiguous()
-                            return float(self.mel_loss(wave_seg[:n], y_hat).item())
+                            return float(
+                                self.mel_loss(
+                                    wave_seg[:n], y_hat, spec[:n], ids[:n]
+                                ).item()
+                            )
 
                         n_cand = int(candidates.shape[0])
                         if n_cand > SPEAKER_MATCH_COARSE_THRESHOLD and bsz > 2:
@@ -1647,8 +1663,32 @@ class Trainer:
         optimizer.step()
         return norm if log_grad_norm else None, True
 
-    def mel_loss(self, wave, y_hat):
-        return self.fn_mel_loss(wave, y_hat) * self.config.train.c_mel / 3.0
+    def mel_loss(self, wave, y_hat, spec=None, ids_slice=None):
+        config = self.config
+        if not getattr(self.args, "l1_mel_loss", False):
+            return self.fn_mel_loss(wave, y_hat) * config.train.c_mel / 3.0
+        with torch.amp.autocast(device_type=self.device.type, enabled=False):
+            wave_mel = spec_to_mel_torch(
+                commons.slice_segments(
+                    spec, ids_slice, self.segment_frames, dim=3
+                ).float(),
+                config.data.filter_length,
+                config.data.n_mel_channels,
+                config.data.sample_rate,
+                config.data.mel_fmin,
+                config.data.mel_fmax,
+            )
+            y_hat_mel = mel_spectrogram_torch(
+                y_hat.float().squeeze(1),
+                config.data.filter_length,
+                config.data.n_mel_channels,
+                config.data.sample_rate,
+                config.data.hop_length,
+                config.data.win_length,
+                config.data.mel_fmin,
+                config.data.mel_fmax,
+            )
+            return self.fn_mel_loss(wave_mel, y_hat_mel) * config.train.c_mel
 
     def prepare_spec(self, spec, spec_lengths):
         if not self.defer_spec:
@@ -1712,9 +1752,9 @@ class Trainer:
         return discriminator_loss(real, fake, return_details=False)[0]
 
     def generator_objective(self, generated, frame_count):
-        wave, y_hat, _, _, z_mask, (_, z_p, m_p, logs_p, _, logs_q) = generated
+        wave, y_hat, spec, ids_slice, z_mask, (_, z_p, m_p, logs_p, _, logs_q) = generated
         # Build the mel branch first to match RVC's waveform gradient accumulation order.
-        loss_mel = self.mel_loss(wave, y_hat)
+        loss_mel = self.mel_loss(wave, y_hat, spec, ids_slice)
         wave_d, y_hat_d = jitter_discriminator_pair(
             wave, y_hat, generator=self._disc_jitter_rng
         )
