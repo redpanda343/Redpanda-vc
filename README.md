@@ -1,46 +1,64 @@
 <p align="center">
-  <img src="assets/applio_mascot.png" alt="Applio mascot" width="180">
+  <img src="assets/applio_mascot.png" alt="Redpanda-VC mascot" width="180">
 </p>
 
-# redpanda-vc
+<h1 align="center">Redpanda-VC</h1>
 
-A fork of [Applio](https://github.com/IAHispano/Applio) for training RVC voice models and running batch and realtime voice conversion.
+<p align="center">
+  A fork of <a href="https://github.com/IAHispano/Applio">Applio</a> focused on improving the quality of RVC voice conversion.
+</p>
 
-## Realtime
+<p align="center">
+  <a href="https://ko-fi.com/lyery">
+    <img src="https://ko-fi.com/img/githubbutton_sm.svg" alt="Support on Ko-fi">
+  </a>
+</p>
 
-- **Desktop GUI:** launch with `run-realtime-gui.bat`.
-- **WebUI:** supports multiple GPUs via isolated workers (`Automatic` assigns each stream to an available GPU) and uses binary WebSockets (including with `--share`, with HTTP fallback).
+## What makes Redpanda-VC different
 
-## Training from scratch
+Most RVC forks still rely on the same original RVC pretrained model from years ago. **Redpanda-VC comes with a brand-new pretrained model that I trained myself** — it doesn't use or build on the original RVC pretrained model, and it's unique to this fork.
 
-New HiFi-GAN generators start with a trainable NSF source gain of `-0.8` to keep the pitch signal strong at initialization. Pretrained and resumed generators keep their saved gain, even when you reset the optimizer.
+The custom pretrained model downloads automatically the first time you launch the app, so you can start training cleaner, better-sounding voice models right away without having to hunt down extra weights.
 
-## Full HiFi-GAN multi-scale discriminator
+## What you can do with it
 
-Enable **Training → Advanced Settings → Full HiFi-GAN MSD** or pass `--full-msd` to either training CLI. The three waveform discriminators process the original audio and two successively downsampled copies. This uses more VRAM than the default compact discriminator. The period and optional V3 STFT branches stay unchanged.
+- **Train better-sounding voice models** with Redpanda-VC's own pretrained model, supporting single-speaker and multi-speaker datasets as well as multi-GPU training.
+- **Convert audio in the WebUI** — single clips, full folders in batch mode, or multiple voice models at once.
+- **Real-time voice conversion** right in your browser (including `--share` sessions and multi-GPU workers) or through the standalone Windows desktop app (`run-realtime-gui.bat`).
+- **Monitor training** directly from the built-in TensorBoard tab.
 
-The trainer keeps the default pretrained generator and skips incompatible default discriminator weights. For custom discriminator weights or a resumed run, match the checkpoint's **Full HiFi-GAN MSD** and **V3 Discriminator** settings.
+## Getting Started
 
-## Multi-speaker training
+### Windows
 
-Numeric speaker folders keep their IDs. The trainer reserves a row for every ID from zero through the highest ID in the file list, including gaps. Use consecutive IDs starting at zero to minimize memory use. Existing file lists work without re-extracting features.
+1. Run `run-install.bat` to create the environment and install dependencies.
+2. Run `run-applio.bat` to start the WebUI.
+3. *(Optional)* Run `run-realtime-gui.bat` for the standalone desktop real-time voice changer.
 
-Keep speaker IDs stable when resuming. If new IDs exceed the checkpoint's capacity, the trainer adds rows with fresh weights and zero optimizer moments while preserving existing rows.
+### Linux
 
-## Multi-GPU training
+1. Run `./run-install.sh` to create the environment and install dependencies.
+2. Run `./run-applio.sh` to start the WebUI.
 
-- Set **GPU Number** under **Training → Advanced Settings** (e.g. `0-1`). Batch size and duration limits apply **per GPU**.
-- Optional multi-GPU and Linux CUDA tuning settings are under **Training → Advanced Settings** (gradient accumulation, DDP gradient precision, `torch.compile`, CUDA Graphs, frame padding, cuDNN autotuning, TF32, DDP bucket autotuning, and NCCL diagnostics).
-- CUDA training enables cuDNN autotuning by default. It works best with repeated input shapes and can increase startup time and peak VRAM use. To disable it, uncheck **cuDNN autotuning** in the Linux WebUI or pass `--no-cudnn-benchmark` to either training CLI.
-- Run `python rvc/train/train.py --help` for all CLI flags, or pass `--benchmark` to measure throughput without writing checkpoints.
+> On Linux, make sure `ffmpeg` is installed, and install `libportaudio2` if you plan to use real-time voice conversion.
+
+All required models — including Redpanda-VC's custom pretrained model — download automatically on first launch.
+
+## Support the Project
+
+Training a brand-new pretrained model from the ground up is genuinely expensive. Unlike a simple UI fork, pushing RVC's audio quality forward takes days and weeks of rented cloud GPUs, long runs, failed experiments, and retraining until the results actually sound better — all paid out of pocket.
+
+Redpanda-VC and its custom pretrained model are shared completely free for everyone, with no paywalls or locked weights. If this fork helps you get cleaner voice models or saves you time, please consider supporting the project on Ko-fi:
+
+[![Support on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/lyery)
+
+**Every donation goes straight toward GPU compute** — paying for the GPU hours needed to train even stronger pretrained models, run new quality experiments, and keep releasing everything free to the community. Even a single coffee directly funds more training time for the next pretrain: **[ko-fi.com/lyery](https://ko-fi.com/lyery)**.
 
 ## Credits
 
 - [Applio](https://github.com/IAHispano/Applio)
 - [ContentVec](https://github.com/auspicious3000/contentvec/)
 - [FireRedVAD](https://github.com/FireRedTeam/FireRedVAD)
-- [HiFi-GAN](https://github.com/jik876/hifi-gan) by Jungil Kong (multi-scale discriminator, MIT)
+- [HiFi-GAN](https://github.com/jik876/hifi-gan) by Jungil Kong (MIT)
 - [Retrieval-based-Voice-Conversion-WebUI](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI)
 - [RMVPE](https://github.com/yxlllc/RMVPE)
-- [RVC-Realtime-GUI](https://github.com/niel-blue/RVC-Realtime-GUI/)
-- [tgm_hifigan](https://github.com/mrtigermeat/tgm_hifigan) by tigermeat (CC BY-NC 4.0)

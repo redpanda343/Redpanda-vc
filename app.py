@@ -191,22 +191,76 @@ gradio-app > .gradio-container {
     font-size: 1.03rem !important;
     line-height: 1.65 !important;
 }
-#applio-github p {
-    margin: 4px 0 0 !important;
+#applio-support {
+    margin-top: 6px;
 }
-#applio-github a {
+#applio-support .rp-header-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+}
+#applio-support .rp-header-btn {
     display: inline-flex;
     align-items: center;
-    padding: 8px 13px;
+    gap: 8px;
+    padding: 9px 15px;
+    border-radius: 9px;
+    font-size: 0.94rem;
+    font-weight: 600;
+    line-height: 1.2;
+    text-decoration: none !important;
+    transition: background-color 0.2s ease, border-color 0.2s ease, transform 0.15s ease;
+}
+#applio-support .rp-header-btn svg {
+    width: 17px;
+    height: 17px;
+    flex-shrink: 0;
+}
+#applio-support .rp-kofi-btn {
+    border: 1px solid #e6a16d;
+    color: #fffaf3 !important;
+    background: #c96f45;
+    box-shadow: 0 4px 14px rgba(201, 111, 69, 0.26);
+}
+#applio-support .rp-kofi-btn:hover {
+    border-color: #f4be91;
+    background: #d88458;
+    transform: translateY(-1px);
+}
+#applio-support .rp-github-btn {
     border: 1px solid rgba(199, 134, 134, 0.36);
-    border-radius: 8px;
     color: #e0aaa2 !important;
     background: rgba(31, 18, 21, 0.62);
-    text-decoration: none !important;
 }
-#applio-github a:hover {
+#applio-support .rp-github-btn:hover {
     border-color: rgba(232, 184, 173, 0.72);
     background: rgba(199, 134, 134, 0.12);
+    transform: translateY(-1px);
+}
+#applio-support .rp-kofi-note {
+    max-width: 640px;
+    margin: 12px 0 0 !important;
+    padding: 10px 14px;
+    border: 1px solid rgba(203, 161, 116, 0.22);
+    border-left: 3px solid #c96f45;
+    border-radius: 10px;
+    background: rgba(201, 111, 69, 0.09);
+    color: #e8d8c5 !important;
+    font-size: 0.9rem !important;
+    line-height: 1.55 !important;
+}
+#applio-support .rp-kofi-note strong {
+    color: #fff3df !important;
+}
+#applio-support .rp-kofi-note a {
+    color: #f2b487 !important;
+    font-weight: 600;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+}
+#applio-support .rp-kofi-note a:hover {
+    color: #ffd5b3 !important;
 }
 #applio-mascot {
     z-index: 1;
@@ -399,7 +453,7 @@ gradio-app > .gradio-container {
 }
 @media (max-width: 720px) {
     .gradio-container { padding: 0 14px 28px !important; }
-    #applio-header { min-height: 0; padding: 28px 24px 0; }
+    #applio-header { min-height: 0; padding: 24px 20px 22px; }
     #applio-mascot { display: none; }
     #main-tabs > .tab-nav { overflow-x: auto; }
 }
@@ -461,13 +515,45 @@ with gr.Blocks(
             gr.Markdown("## redpanda-vc", elem_id="applio-title")
             gr.Markdown(
                 i18n(
-                    "A simple, high-quality voice conversion tool focused on ease of use and performance."
+                    "A fork of Applio focused on improving RVC voice quality, powered by a custom pretrained model unique to Redpanda-VC."
                 ),
                 elem_id="applio-description",
             )
-            gr.Markdown(
-                i18n("[GitHub](https://github.com/redpanda343/redpanda-rvc)"),
-                elem_id="applio-github",
+            gr.HTML(
+                value=(
+                    '<div class="rp-header-actions">'
+                    '<a class="rp-header-btn rp-kofi-btn" href="https://ko-fi.com/lyery" '
+                    'target="_blank" rel="noopener noreferrer">'
+                    '<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">'
+                    '<path d="M5 6.5h10.5a1 1 0 0 1 1 1v6.2a5.3 5.3 0 0 1-5.3 5.3H9.3A5.3 5.3 0 0 1 4 13.7V7.5a1 1 0 0 1 1-1Z" '
+                    'stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>'
+                    '<path d="M16.5 8.5h1.9a2.6 2.6 0 0 1 0 5.2h-1.9" '
+                    'stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>'
+                    '<path d="M10.25 15.1c-1.7-1.15-2.85-2.16-2.85-3.44a1.75 1.75 0 0 1 2.85-1.36 1.75 1.75 0 0 1 2.85 1.36c0 1.28-1.15 2.29-2.85 3.44Z" '
+                    'fill="currentColor"/>'
+                    "</svg>"
+                    f'<span>{i18n("Support on Ko-fi")}</span>'
+                    "</a>"
+                    '<a class="rp-header-btn rp-github-btn" href="https://github.com/redpanda343/Redpanda-vc" '
+                    'target="_blank" rel="noopener noreferrer">'
+                    '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">'
+                    '<path d="M12 2C6.48 2 2 6.58 2 12.23c0 4.52 2.87 8.35 6.84 9.7.5.1.68-.22.68-.49 0-.24-.01-1.04-.01-1.88-2.78.62-3.37-1.21-3.37-1.21-.45-1.18-1.11-1.49-1.11-1.49-.91-.64.07-.63.07-.63 1 .07 1.53 1.05 1.53 1.05.9 1.57 2.35 1.12 2.92.86.09-.66.35-1.12.64-1.38-2.22-.26-4.56-1.14-4.56-5.06 0-1.12.39-2.03 1.03-2.75-.1-.26-.45-1.3.1-2.71 0 0 .84-.27 2.75 1.05a9.35 9.35 0 0 1 5 0c1.91-1.32 2.75-1.05 2.75-1.05.55 1.41.2 2.45.1 2.71.64.72 1.03 1.63 1.03 2.75 0 3.93-2.34 4.8-4.57 5.05.36.32.68.94.68 1.9 0 1.37-.01 2.47-.01 2.81 0 .27.18.6.69.49A10.24 10.24 0 0 0 22 12.23C22 6.58 17.52 2 12 2Z"/>'
+                    "</svg>"
+                    f'<span>{i18n("GitHub")}</span>'
+                    "</a>"
+                    "</div>"
+                    '<p class="rp-kofi-note">'
+                    f'<strong>{i18n("Help fund better free RVC pretrains:")}</strong> '
+                    + i18n(
+                        "Training a brand-new pretrained model from the ground up takes days of paid GPU compute out of pocket, and Redpanda-VC is shared completely free with no paywalls. Every donation on "
+                    )
+                    + '<a href="https://ko-fi.com/lyery" target="_blank" rel="noopener noreferrer">ko-fi.com/lyery</a>'
+                    + i18n(
+                        " goes straight toward GPU hours for stronger future pretrains and ongoing quality improvements."
+                    )
+                    + "</p>"
+                ),
+                elem_id="applio-support",
             )
         gr.Image(
             value="assets/applio_mascot.png",
