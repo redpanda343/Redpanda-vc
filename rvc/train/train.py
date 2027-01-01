@@ -47,6 +47,8 @@ LATEST_CHECKPOINT_SUFFIX = 2333333
 DEFAULT_DDP_BUCKET_CAP_MB = 50
 DEFAULT_WEIGHT_DECAY = 0.01
 DISC_JITTER_SHIFT = 256
+ENABLE_UPSAMPLE_EO_LOSS = False
+ENABLE_NYQUIST_MIRROR_LOSS = False
 UPSAMPLE_EO_WEIGHT = 4.0
 NYQUIST_MIRROR_WEIGHT = 40.0
 FINETUNE_FS2_MIRROR_WEIGHT = 3.0
@@ -1748,17 +1750,22 @@ class Trainer:
         loss_kl = kl_loss(z_p, logs_q, m_p, logs_p, z_mask, frame_count) * self.config.train.c_kl
         loss_fm = feature_loss(fmap_r, fmap_g)
         loss_gen = generator_loss(fake)[0]
-        loss_eo = upsample_anti_imaging_loss(self.generator())
-        if loss_eo is not None:
-            loss_eo = loss_eo * UPSAMPLE_EO_WEIGHT
-        if self.finetune_clean_losses:
-            loss_mir, mir_raw = nyquist_fs2_mean_loss(y_hat, wave, return_raw=True)
-            self._last_nyquist_mirror = mir_raw
-            loss_mir = loss_mir * FINETUNE_FS2_MIRROR_WEIGHT
-        else:
-            loss_mir, mir_raw = nyquist_mirror_loss(y_hat, wave, return_raw=True)
-            self._last_nyquist_mirror = mir_raw
-            loss_mir = loss_mir * NYQUIST_MIRROR_WEIGHT
+        loss_eo = None
+        if ENABLE_UPSAMPLE_EO_LOSS and UPSAMPLE_EO_WEIGHT > 0.0:
+            loss_eo = upsample_anti_imaging_loss(self.generator())
+            if loss_eo is not None:
+                loss_eo = loss_eo * UPSAMPLE_EO_WEIGHT
+        loss_mir = None
+        self._last_nyquist_mirror = None
+        if ENABLE_NYQUIST_MIRROR_LOSS:
+            if self.finetune_clean_losses and FINETUNE_FS2_MIRROR_WEIGHT > 0.0:
+                loss_mir, mir_raw = nyquist_fs2_mean_loss(y_hat, wave, return_raw=True)
+                self._last_nyquist_mirror = mir_raw
+                loss_mir = loss_mir * FINETUNE_FS2_MIRROR_WEIGHT
+            elif not self.finetune_clean_losses and NYQUIST_MIRROR_WEIGHT > 0.0:
+                loss_mir, mir_raw = nyquist_mirror_loss(y_hat, wave, return_raw=True)
+                self._last_nyquist_mirror = mir_raw
+                loss_mir = loss_mir * NYQUIST_MIRROR_WEIGHT
 
         total = loss_gen + loss_fm + loss_mel + loss_kl
         if loss_eo is not None:
@@ -1945,11 +1952,12 @@ class Trainer:
                         float(value.item()) if isinstance(value, torch.Tensor) else float(value)
                     )
             scalars.update(self._discriminator_diagnostics(self.discriminator()))
-            with torch.no_grad():
-                eo_val = upsample_anti_imaging_loss(self.generator())
-            if eo_val is not None:
-                scalars["diag/g_ups_last_eo"] = float(eo_val.item())
-            if self._last_nyquist_mirror is not None:
+            if ENABLE_UPSAMPLE_EO_LOSS:
+                with torch.no_grad():
+                    eo_val = upsample_anti_imaging_loss(self.generator())
+                if eo_val is not None:
+                    scalars["diag/g_ups_last_eo"] = float(eo_val.item())
+            if ENABLE_NYQUIST_MIRROR_LOSS and self._last_nyquist_mirror is not None:
                 scalars["diag/g_nyquist_mirror"] = float(self._last_nyquist_mirror.item())
             if self.scaler_d.is_enabled():
                 scalars["diag/fp16_scale_d"] = float(self.scaler_d.get_scale())
